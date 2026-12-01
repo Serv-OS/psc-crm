@@ -199,7 +199,7 @@ async function claude(apiKey: string, model: string, address: string, enquirer: 
         system: SYSTEM,
         output_config: { effort: "medium" },
         fallbacks: "default",
-        tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 15, user_location: { type: "approximate", country: "US", region: "California" } }],
+        tools: [{ type: "web_search_20260209", name: "web_search", max_uses: 8, user_location: { type: "approximate", country: "US", region: "California" } }],
         messages,
       }),
     });
@@ -299,7 +299,7 @@ serve(async (req) => {
     const { data: row, error } = await supabase.from("house_research").insert({ location_id: loc.id, address, created_by: prof.id }).select("id").single();
     if (error) return json({ error: error.message }, 500);
 
-    const work = run(supabase, row.id, loc, cfg.api_key, "claude-opus-5-5", gkey);
+    const work = run(supabase, row.id, loc, cfg.api_key, "claude-sonnet-5-5", gkey); // Sonnet (1 Dec 2026, cost): about a fifth of Opus per search
     // @ts-ignore EdgeRuntime is provided by Supabase
     if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(work); else await work;
     return json({ id: row.id });
