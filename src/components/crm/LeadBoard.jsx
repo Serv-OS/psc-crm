@@ -177,9 +177,9 @@ export default function LeadBoard({ profile, onNavigate, prefill, onPrefillConsu
     load();
   };
 
-  // The lead data sits here, validated and ready, while the scope-of-work
-  // questionnaire is completed. Nothing is inserted until it is — a lead
-  // without the qualification checklist can no longer exist from this screen.
+  // Peter, 1 Dec 2026: the scope of work works like the intro call. The lead is
+  // saved straight away and the Scope of work card on the lead says "Complete
+  // it now"; nobody is made to fill in the on-site survey before the lead exists.
   const [scopeFor, setScopeFor] = useState(null);
 
   const createLead = async (e) => {
@@ -222,17 +222,16 @@ export default function LeadBoard({ profile, onNavigate, prefill, onPrefillConsu
       if (!ex?.length) await supabase.from('associations').insert({ from_type: 'contact', from_id: contactId, to_type: 'location', to_id: locationId, label: 'primary_contact' });
     }
 
-    // Everything the lead needs is validated and linked. The record itself
-    // waits for the questionnaire.
-    setScopeFor({
+    // Everything the lead needs is validated and linked: save it now.
+    await finishCreate(null, {
       name: newName.trim(), source: newSource, priority: newPriority,
       location_id: locationId, contact_id: contactId,
       notes: newNotes.trim() || null,
     });
   };
 
-  const finishCreate = async (scopeAnswers) => {
-    const pending = scopeFor;
+  const finishCreate = async (scopeAnswers, pendingLead = null) => {
+    const pending = pendingLead || scopeFor;
     setScopeFor(null);
     const { data: newLead, error } = await supabase.from('leads').insert({
       ...pending, owner_id: profile.id,
@@ -243,13 +242,15 @@ export default function LeadBoard({ profile, onNavigate, prefill, onPrefillConsu
     // summary lands in the lead's feed, the structured answers travel in
     // channel_metadata for the Scope card, and each edit adds a new version
     // rather than overwriting history.
-    const { error: actErr } = await supabase.from('crm_activities').insert({
-      type: 'note', subject_type: 'lead', subject_id: newLead.id,
-      actor_id: profile.id, is_internal: true,
-      body: summarize(scopeAnswers),
-      channel_metadata: { kind: SCOPE_KIND, answers: scopeAnswers, completed_by: profile.id, completed_at: new Date().toISOString() },
-    });
-    if (actErr) alert('Lead created, but the questionnaire failed to attach: ' + actErr.message);
+    if (scopeAnswers) {
+      const { error: actErr } = await supabase.from('crm_activities').insert({
+        type: 'note', subject_type: 'lead', subject_id: newLead.id,
+        actor_id: profile.id, is_internal: true,
+        body: summarize(scopeAnswers),
+        channel_metadata: { kind: SCOPE_KIND, answers: scopeAnswers, completed_by: profile.id, completed_at: new Date().toISOString() },
+      });
+      if (actErr) alert('Lead created, but the questionnaire failed to attach: ' + actErr.message);
+    }
 
     // Reset form
     setNewName(''); setNewSource('website'); setNewPriority('medium');
