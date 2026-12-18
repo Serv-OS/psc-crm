@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { DISQUALIFY_REASONS, OTHER, disqualifyReasonText } from '../../lib/disqualifyReasons';
+import { DISQUALIFY_REASONS, OTHER, SPAM, disqualifyReasonText } from '../../lib/disqualifyReasons';
 
 /**
  * Why is this lead out? Five reasons for a construction company and Other with a typed box
@@ -37,6 +37,11 @@ export default function DisqualifyDialog({ leadName, onCancel, onConfirm }) {
               <span className="text-sm">{r.label}</span>
             </label>
           ))}
+          {reason === SPAM && (
+            <div className="mt-1 px-3 py-2 rounded-xl border border-red-300 bg-red-50 text-sm text-red-700">
+              Spam is deleted for good, and their email and phone are blocked from sending the website form again.
+            </div>
+          )}
           {reason === OTHER && (
             <textarea autoFocus value={other} onChange={e => setOther(e.target.value)} rows={3} maxLength={300}
               placeholder="Type the reason"
@@ -49,7 +54,7 @@ export default function DisqualifyDialog({ leadName, onCancel, onConfirm }) {
             className="px-3 py-1.5 text-[11px] font-bold text-dim hover:text-paper rounded-lg">Cancel</button>
           <button type="button" onClick={confirm} disabled={!text || busy}
             className="px-3 py-1.5 text-[11px] font-bold text-white bg-red-600 rounded-lg hover:bg-red-700 disabled:opacity-40 disabled:cursor-not-allowed">
-            {busy ? 'Saving' : 'Disqualify'}
+            {busy ? 'Saving' : reason === SPAM ? 'Delete as spam' : 'Disqualify'}
           </button>
         </div>
       </div>

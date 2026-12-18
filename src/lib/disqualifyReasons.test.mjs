@@ -5,12 +5,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { DISQUALIFY_REASONS, OTHER, disqualifyReasonText, reasonBucket } from './disqualifyReasons.js';
+import { DISQUALIFY_REASONS, OTHER, SPAM, disqualifyReasonText, reasonBucket, isSpamReason } from './disqualifyReasons.js';
 
-test('five fixed reasons, then Other, each with its own key', () => {
-  assert.equal(DISQUALIFY_REASONS.length, 6);
-  assert.equal(DISQUALIFY_REASONS[5].key, OTHER);
-  assert.equal(new Set(DISQUALIFY_REASONS.map((r) => r.key)).size, 6);
+test('five fixed reasons, Spam, then Other, each with its own key', () => {
+  assert.equal(DISQUALIFY_REASONS.length, 7);
+  assert.equal(DISQUALIFY_REASONS[5].key, SPAM);
+  assert.equal(DISQUALIFY_REASONS[6].key, OTHER);
+  assert.equal(new Set(DISQUALIFY_REASONS.map((r) => r.key)).size, 7);
   for (const r of DISQUALIFY_REASONS) assert.ok(r.label.length > 3 && !/[–—]/.test(r.label), r.key);
 });
 
@@ -40,4 +41,13 @@ test('both lead screens use the dialog and no browser prompt is left; a disquali
     assert.match(src, /stage: 'disqualified', disqualified_reason: reason/, `${f} saves the reason`);
     assert.match(src, /to_stage: 'disqualified'/, `${f} records the stage change`);
   }
+});
+
+test('Spam saves its label and is spotted for deletion; nothing else is', () => {
+  const t = disqualifyReasonText({ reason: SPAM });
+  assert.equal(t, 'Spam or junk');
+  assert.equal(isSpamReason(t), true);
+  assert.equal(isSpamReason('Budget does not fit the job'), false);
+  assert.equal(isSpamReason('spam'), false, 'typed Other words never delete');
+  assert.equal(isSpamReason(null), false);
 });
