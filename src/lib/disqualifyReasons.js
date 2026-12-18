@@ -8,6 +8,9 @@
 // Pure: no React, no Supabase. Tests: disqualifyReasons.test.mjs.
 
 export const OTHER = 'other';
+export const SPAM = 'spam';
+// SEA 11 Dec 2026, PSC 18 Dec 2026: spam and junk leads are deleted for good, not kept as disqualified.
+export const SPAM_LABEL = 'Spam or junk';
 
 export const DISQUALIFY_REASONS = Object.freeze([
   { key: 'out_of_area',       label: 'Outside our service area' },
@@ -15,6 +18,7 @@ export const DISQUALIFY_REASONS = Object.freeze([
   { key: 'another_contractor', label: 'Went with another contractor' },
   { key: 'no_response',       label: 'Could not reach them after follow ups' },
   { key: 'wrong_work',        label: 'Not the kind of work we do' },
+  { key: SPAM,                label: SPAM_LABEL },
   { key: OTHER,               label: 'Other' },
 ]);
 
@@ -33,4 +37,9 @@ export function reasonBucket(savedText) {
   if (!t) return null;
   const hit = DISQUALIFY_REASONS.find((x) => x.key !== OTHER && x.label === t);
   return hit ? hit.key : OTHER;
+}
+
+/** True when the saved words mean the lead is spam and should be deleted. */
+export function isSpamReason(savedText) {
+  return String(savedText || '').trim() === SPAM_LABEL;
 }
