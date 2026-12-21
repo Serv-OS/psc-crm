@@ -1,0 +1,204 @@
+-- 094: QuickBooks Online sync, slice 1 (CRM 0.10.0). Safe to run twice.
+--
+-- What it adds:
+--   qbo_connection   the one QuickBooks company PSC is connected to (sealed tokens).
+--                    Server only: no browser or CRM login can read it.
+--   qbo_settings     accounts chosen, auto sync on/off, test mode, the pass lock.
+--                    Server only (owners change it through the qbo-sync function).
+--   qbo_links        every CRM record sent to QuickBooks: its QuickBooks id, what was
+--                    sent (a hash, so a change is seen), test flag, errors and tries.
+--                    Records with an error are the retry queue.
+--   qbo_sync_log     one line per thing sent, refused, voided or cleaned up.
+--   credit_notes, credit_note_lines   credit notes raised against an invoice.
+--   quotes.job_number                 the job number, = the quote number once the
+--                                     contract is signed, accepted or won.
+--   cron qbo-sync    every 15 minutes, a background pass.
+
+-- ── QuickBooks connection (one company) ─────────────────────────────────────
+create table if not exists public.qbo_connection (
+  id                      int primary key default 1 check (id = 1),
+  realm_id                text not null,
+  environment             text not null check (environment in ('production', 'sandbox')),
+  company_name            text,
+  country                 text,
+  home_currency           text,
+  access_token_enc        text not null,
+  refresh_token_enc       text not null,
+  access_expires_at       timestamptz,
+  refresh_expires_at      timestamptz,
+  refresh_hard_expires_at timestamptz,
+  scopes                  text,
+  connected_by            uuid,
+  connected_at            timestamptz not null default now(),
+  last_error              text,
+  last_error_at           timestamptz,
+  updated_at              timestamptz not null default now()
+);
+alter table public.qbo_connection enable row level security;
+revoke all on public.qbo_connection from anon, authenticated;
+
+-- ── Settings ────────────────────────────────────────────────────────────────
+create table if not exists public.qbo_settings (
+  id                      int primary key default 1 check (id = 1),
+  income_account_id       text,
+  income_account_name     text,
+  stripe_account_id       text,
+  stripe_account_name     text,
+  auto_sync               boolean not null default true,
+  -- Starts ON: the first sends go to the live QuickBooks file as test records.
+  test_mode               boolean not null default true,
+  -- Invoices issued before this date are never sent (old history stays out).
+  start_date              date not null default current_date,
+  last_pass_at            timestamptz,
+  last_pass_result        jsonb,
+  pass_lock_until         timestamptz,
+  updated_at              timestamptz not null default now()
+);
+insert into public.qbo_settings (id) values (1) on conflict (id) do nothing;
+alter table public.qbo_settings enable row level security;
+revoke all on public.qbo_settings from anon, authenticated;
+
+-- ── Links: what each CRM record is in QuickBooks ────────────────────────────
+-- crm_type: customer (contact id), job (quote id), item (lower case item name),
+-- invoice, payment (invoice id), credit_note, credit_apply (credit note id).
+create table if not exists public.qbo_links (
+  id               uuid primary key default gen_random_uuid(),
+  crm_type         text not null,
+  crm_key          text not null,
+  qbo_type         text not null,
+  qbo_id           text,
+  sync_token       text,
+  sent_hash        text,
+  test             boolean not null default false,
+  state            text not null default 'ok' check (state in ('ok', 'error', 'voided', 'test_removed')),
+  last_error       text,
+  tries            int not null default 0,
+  label            text,
+  last_synced_at   timestamptz,
+  created_at       timestamptz not null default now(),
+  updated_at       timestamptz not null default now(),
+  unique (crm_type, crm_key)
+);
+create index if not exists qbo_links_state_idx on public.qbo_links (state);
+create index if not exists qbo_links_test_idx on public.qbo_links (test) where test;
+alter table public.qbo_links enable row level security;
+revoke all on public.qbo_links from anon, authenticated;
+
+create table if not exists public.qbo_sync_log (
+  id         bigserial primary key,
+  at         timestamptz not null default now(),
+  kind       text not null,
+  crm_type   text,
+  crm_key    text,
+  outcome    text not null check (outcome in ('ok', 'error', 'skipped')),
+  qbo_id     text,
+  message    text,
+  tid        text,
+  by_user    uuid
+);
+create index if not exists qbo_sync_log_at_idx on public.qbo_sync_log (at desc);
+alter table public.qbo_sync_log enable row level security;
+revoke all on public.qbo_sync_log from anon, authenticated;
+
+-- ── Credit notes ────────────────────────────────────────────────────────────
+create sequence if not exists public.credit_note_number_seq start 1;
+
+create table if not exists public.credit_notes (
+  id             uuid primary key default gen_random_uuid(),
+  credit_number  int not null default nextval('public.credit_note_number_seq') unique,
+  invoice_id     uuid references public.invoices(id) on delete set null,
+  contact_id     uuid references public.contacts(id) on delete set null,
+  quote_id       uuid references public.quotes(id) on delete set null,
+  issue_date     date not null default current_date,
+  reason         text,
+  subtotal       numeric not null default 0,
+  total          numeric not null default 0,
+  status         text not null default 'issued' check (status in ('issued', 'void')),
+  created_by     uuid,
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now()
+);
+create table if not exists public.credit_note_lines (
+  id              uuid primary key default gen_random_uuid(),
+  credit_note_id  uuid not null references public.credit_notes(id) on delete cascade,
+  name            text not null,
+  description     text,
+  qty             numeric not null default 1,
+  unit_price      numeric not null default 0,
+  sort            int not null default 0
+);
+create index if not exists credit_notes_invoice_idx on public.credit_notes (invoice_id);
+create index if not exists credit_note_lines_note_idx on public.credit_note_lines (credit_note_id);
+
+alter table public.credit_notes enable row level security;
+alter table public.credit_note_lines enable row level security;
+drop policy if exists credit_notes_read on public.credit_notes;
+create policy credit_notes_read on public.credit_notes for select to authenticated using (true);
+drop policy if exists credit_notes_write on public.credit_notes;
+create policy credit_notes_write on public.credit_notes for all to authenticated
+  using (public.current_user_role() = any (array['editor', 'owner']))
+  with check (public.current_user_role() = any (array['editor', 'owner']));
+drop policy if exists credit_note_lines_read on public.credit_note_lines;
+create policy credit_note_lines_read on public.credit_note_lines for select to authenticated using (true);
+drop policy if exists credit_note_lines_write on public.credit_note_lines;
+create policy credit_note_lines_write on public.credit_note_lines for all to authenticated
+  using (public.current_user_role() = any (array['editor', 'owner']))
+  with check (public.current_user_role() = any (array['editor', 'owner']));
+grant usage on sequence public.credit_note_number_seq to authenticated;
+
+drop trigger if exists trg_credit_notes_touch on public.credit_notes;
+create trigger trg_credit_notes_touch before update on public.credit_notes
+  for each row execute function public.touch_updated_at();
+
+-- ── Job number on the contract ──────────────────────────────────────────────
+alter table public.quotes add column if not exists job_number int;
+create unique index if not exists quotes_job_number_key on public.quotes (job_number) where job_number is not null;
+
+create or replace function public.set_quote_job_number() returns trigger
+language plpgsql as $$
+begin
+  if new.job_number is null
+     and (new.signed_at is not null or new.accepted_at is not null
+          or new.status in ('signed', 'paid', 'won')) then
+    new.job_number := new.quote_number;
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists trg_quote_job_number on public.quotes;
+create trigger trg_quote_job_number before insert or update on public.quotes
+  for each row execute function public.set_quote_job_number();
+
+update public.quotes set job_number = quote_number
+ where job_number is null
+   and (signed_at is not null or accepted_at is not null or status in ('signed', 'paid', 'won'));
+
+-- ── Every 15 minutes: a background pass (qbo-sync is deployed --no-verify-jwt;
+--    a call with no login only runs the pass, which sends what the CRM already holds).
+create extension if not exists pg_cron;
+create extension if not exists pg_net;
+do $$ begin perform cron.unschedule('qbo-sync'); exception when others then null; end $$;
+select cron.schedule('qbo-sync', '*/15 * * * *', $c$
+  SELECT net.http_post(
+    url := 'https://xxazlzkhwraqfeqjzviz.supabase.co/functions/v1/qbo-sync',
+    headers := '{"Content-Type": "application/json"}'::jsonb,
+    body := '{"action":"cron"}'::jsonb, timeout_milliseconds := 150000);
+$c$);
+
+notify pgrst, 'reload schema';
+
+-- Check: expect 4 server only tables with rls on, settings row 1, a job number on
+-- every signed or won quote, and the timer.
+select
+  (select count(*) from pg_class where relname in ('qbo_connection', 'qbo_settings', 'qbo_links', 'qbo_sync_log') and relrowsecurity) as server_tables,
+  has_table_privilege('authenticated', 'public.qbo_connection', 'select') as staff_can_read_tokens,
+  (select count(*) from public.qbo_settings) as settings_rows,
+  (select count(*) from public.quotes where job_number is not null) as jobs_numbered,
+  (select count(*) from cron.job where jobname = 'qbo-sync') as timer;
+
+-- ROLLBACK
+--   select cron.unschedule('qbo-sync');
+--   drop trigger trg_quote_job_number on public.quotes; drop function public.set_quote_job_number();
+--   alter table public.quotes drop column job_number;
+--   drop table public.credit_note_lines, public.credit_notes, public.qbo_sync_log, public.qbo_links, public.qbo_settings, public.qbo_connection;
+--   drop sequence public.credit_note_number_seq;
