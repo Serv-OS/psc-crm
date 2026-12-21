@@ -2,6 +2,7 @@ import { useEffect, useState, useMemo, useRef } from 'react';
 import { supabase } from '../../lib/supabase';
 import { handleClosedWon } from '../../lib/dealHelpers';
 import { buildEngineConfig, computeQuote, buildEstimateRecord } from '../../lib/quoteEngine';
+import { DEFAULT_STAGES, defaultStages, stageAmounts, stageCents, scheduleLabel } from '../../lib/paymentStages';
 import { pickOptions, picksToQty, qtyToPicks, quickLines, isPerSqft, autoTrimLengths } from '../../lib/quickEstimate';
 
 const STATUS_STYLES = {
@@ -42,6 +43,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
   const [picks, setPicks] = useState({ siding: '', trim: '', trimLengths: '', extras: {} });
   const [rawProducts, setRawProducts] = useState([]);
   const [trimPer, setTrimPer] = useState(25);
+  const [defaultSched, setDefaultSched] = useState(() => DEFAULT_STAGES.map(x => ({ ...x })));
   const [stages, setStages] = useState([]); // payment schedule: [{ key, id?, name, basis, value, is_deposit, status?, invoice? }]
 
   const canWrite = profile.role === 'owner' || profile.role === 'editor';
@@ -49,7 +51,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
   useEffect(() => { load(); }, [quoteId]);
 
   // A staged quote with no schedule yet starts from the house standard
-  // (40 / 30 / 30) instead of an empty panel — Save still validates that the
+  // (Pricing > Payment schedule) instead of an empty panel — Save still validates that the
   // stages reconcile to the customer total. Once per visit, so deliberately
   // clearing the schedule isn't fought.
   const seededRef = useRef(false);
@@ -70,6 +72,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
       supabase.from('quote_config_install_materials').select('*').eq('active', true).order('sort'),
       supabase.from('quote_config_demo_rates').select('*').eq('active', true).order('sort'),
     ]);
+    setDefaultSched(defaultStages(conf.data?.default_stages));
     setQuote(q.data);
     const engineCfg = buildEngineConfig({
       config: conf.data || {}, products: prods.data || [],
@@ -120,8 +123,8 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
     const { data: invs } = await supabase.from('invoices').select('id, invoice_number, status, total, public_token, stage_id').eq('quote_id', quoteId);
     setStages((st || []).map((s, i) => ({
       key: s.id, id: s.id, name: s.name, basis: s.basis,
-      value: s.basis === 'percent' ? String(s.percent ?? '') : String(s.amount ?? ''),
-      is_deposit: s.is_deposit, status: s.status,
+      value: s.basis === 'percent' ? String(s.percent ?? '') : s.basis === 'balance' ? '' : String(s.amount ?? ''),
+      is_deposit: s.is_deposit, status: s.status, amount: Number(s.amount) || 0,
       invoice: (invs || []).find(iv => iv.stage_id === s.id) || null,
     })));
   };
@@ -175,8 +178,13 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
   const removeCustom = (key) => setCustomItems(customItems.filter(c => c.key !== key));
 
   // ── Payment schedule (staged billing) ──
-  const stageAmount = (s) => s.basis === 'percent' ? customerTotal * (Number(s.value) || 0) / 100 : (Number(s.value) || 0);
-  const stagesTotal = stages.reduce((a, s) => a + stageAmount(s), 0);
+  // A 'balance' stage is whatever is left after the others (paymentStages.js).
+  // Once a stage is invoiced or charged the stored amounts are what is billed, so show those;
+  // working the Balance out again would hide a price change made after that.
+  const anyLocked = stages.some(s => s.status && s.status !== 'pending');
+  const shownAmounts = anyLocked ? stages.map(s => Number(s.amount) || 0) : stageAmounts(stages, customerTotal);
+  const stageAmount = (s) => shownAmounts[stages.indexOf(s)] ?? 0;
+  const stagesTotal = shownAmounts.reduce((a, v) => a + v, 0);
   const stagesRemainder = customerTotal - stagesTotal;
   const stagesReconciled = stages.length > 0 && Math.abs(stagesRemainder) < 0.01;
   const stagesLocked = stages.some(s => s.status && s.status !== 'pending'); // a stage already invoiced/charged → don't let edits desync money
@@ -184,11 +192,10 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
     key: `s${Date.now()}`, name: preset?.name || (stages.length === 0 ? 'Deposit' : `Stage ${stages.length + 1}`),
     basis: preset?.basis || 'percent', value: preset?.value ?? '', is_deposit: stages.length === 0, status: 'pending', invoice: null,
   }]);
-  const seedSchedule = () => setStages([
-    { key: `s${Date.now()}`, name: 'Deposit', basis: 'percent', value: '40', is_deposit: true, status: 'pending', invoice: null },
-    { key: `s${Date.now() + 1}`, name: 'Mid-project', basis: 'percent', value: '30', is_deposit: false, status: 'pending', invoice: null },
-    { key: `s${Date.now() + 2}`, name: 'On completion', basis: 'percent', value: '30', is_deposit: false, status: 'pending', invoice: null },
-  ]);
+  const seedSchedule = () => setStages(defaultSched.map((d, i) => ({
+    key: `s${Date.now() + i}`, name: d.name, basis: d.basis, value: d.basis === 'balance' ? '' : String(d.value ?? ''),
+    is_deposit: i === 0, status: 'pending', invoice: null,
+  })));
   const updateStage = (key, patch) => setStages(stages.map(s => s.key === key ? { ...s, ...patch } : s));
   const removeStage = (key) => setStages(stages.filter(s => s.key !== key).map((s, i) => ({ ...s, is_deposit: i === 0 })));
 
@@ -247,6 +254,7 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
     if (quote.payment_terms === 'staged' && !stagesLocked) {
       if (!stages.length) { alert('Add a payment schedule (a deposit + milestones), or change the payment terms.'); return; }
       if (!stagesReconciled) { alert(`The payment stages must total the customer price of ${money(customerTotal)} before saving.`); return; }
+      if (shownAmounts.some(a => a < 0)) { alert(`A payment stage is below $0. The other stages add up to more than the customer price of ${money(customerTotal)}. Lower them before saving.`); return; }
     }
     setSaving(true); setSaved(false);
     const now = new Date().toISOString();
@@ -296,27 +304,24 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
       const { data: freshStages } = await supabase.from('payment_stages').select('status').eq('quote_id', quoteId);
       const freshLocked = (freshStages || []).some(s => s.status && s.status !== 'pending');
       if (!freshLocked) {
-        await supabase.from('payment_stages').delete().eq('quote_id', quoteId);
+        const oldIds = (await supabase.from('payment_stages').select('id').eq('quote_id', quoteId)).data?.map(r => r.id) || [];
+        let insertedOk = true;
         if (quote.payment_terms === 'staged' && stages.length) {
           // Integer-cent allocation: percent stages round to cents, the LAST stage
           // absorbs the remainder so the stages always sum to the customer total exactly.
-          const totalCents = Math.round(customerTotal * 100);
-          let allocated = 0;
+          // A 'balance' stage takes what is left instead (paymentStages.js stageCents).
+          const cents = stageCents(stages, Math.round(customerTotal * 100));
           const rows = stages.map((s, i) => {
-            let cents;
-            if (i === stages.length - 1) cents = totalCents - allocated;
-            else {
-              cents = s.basis === 'percent' ? Math.round(totalCents * (Number(s.value) || 0) / 100) : Math.round((Number(s.value) || 0) * 100);
-              allocated += cents;
-            }
             return {
               quote_id: quoteId, name: s.name || `Stage ${i + 1}`, sort: i, basis: s.basis,
               percent: s.basis === 'percent' ? (Number(s.value) || 0) : 0,
-              amount: cents / 100, is_deposit: i === 0, status: 'pending',
+              amount: cents[i] / 100, is_deposit: i === 0, status: 'pending',
             };
           });
-          await supabase.from('payment_stages').insert(rows);
+          const { error: stErr } = await supabase.from('payment_stages').insert(rows);
+          if (stErr) { insertedOk = false; alert('The payment schedule could not be saved, so the old one is kept: ' + stErr.message); }
         }
+        if (insertedOk && oldIds.length) await supabase.from('payment_stages').delete().in('id', oldIds);
       }
     }
 
@@ -390,13 +395,13 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
               <div className="glass-card rounded-2xl overflow-hidden border-l-2 border-ember">
                 <div className="px-4 py-3 border-b border-bdr flex items-center gap-2">
                   <h3 className="text-sm font-bold text-paper">Payment schedule</h3>
-                  <span className="text-[10px] text-dim">Deposit + milestones — charged manually as the build progresses</span>
+                  <span className="text-[10px] text-dim">Deposit and milestones, charged as the build progresses</span>
                   {canWrite && !stagesLocked && stages.length > 0 && <button onClick={() => addStage()} className="ml-auto text-xs text-ember hover:text-ember-deep font-medium">+ Add stage</button>}
                 </div>
                 {stages.length === 0 ? (
                   <div className="p-5 text-center">
                     <div className="text-xs text-dim mb-2">No stages yet — split the {money(customerTotal)} into a deposit + milestones.</div>
-                    {canWrite && <div className="flex gap-2 justify-center"><button onClick={seedSchedule} className="text-xs btn-glass px-3 py-1.5 rounded-lg font-medium">Deposit + 2 stages (40 / 30 / 30)</button><button onClick={() => addStage()} className="text-xs btn-ghost px-3 py-1.5 rounded-lg">+ Add one stage</button></div>}
+                    {canWrite && <div className="flex gap-2 justify-center"><button onClick={seedSchedule} className="text-xs btn-glass px-3 py-1.5 rounded-lg font-medium">Default schedule ({scheduleLabel(defaultSched)})</button><button onClick={() => addStage()} className="text-xs btn-ghost px-3 py-1.5 rounded-lg">+ Add one stage</button></div>}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -413,9 +418,11 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
                               <input className={cell + ' w-full'} value={s.name} onChange={e => updateStage(s.key, { name: e.target.value })} disabled={!canWrite || stagesLocked} placeholder="Stage name" />
                               {i === 0 && <span className="block text-[9px] text-ember font-bold uppercase mt-0.5">Deposit · charged at signing</span>}
                             </td>
-                            <td className="px-2 py-2"><select className={cell + ' w-14'} value={s.basis} onChange={e => updateStage(s.key, { basis: e.target.value })} disabled={!canWrite || stagesLocked}><option value="percent">%</option><option value="fixed">$</option></select></td>
-                            <td className="px-2 py-2 text-right"><input type="number" className={cell + ' w-16 text-right'} value={s.value} onChange={e => updateStage(s.key, { value: e.target.value })} disabled={!canWrite || stagesLocked} placeholder="0" /></td>
-                            <td className="px-3 py-2 text-right font-mono text-paper">{money(stageAmount(s))}</td>
+                            <td className="px-2 py-2"><select className={cell + ' w-14'} value={s.basis} onChange={e => updateStage(s.key, { basis: e.target.value })} disabled={!canWrite || stagesLocked}><option value="percent">%</option><option value="fixed">$</option><option value="balance">Balance</option></select></td>
+                            <td className="px-2 py-2 text-right">{s.basis === 'balance'
+                              ? <span className="text-[11px] text-dim">what is left</span>
+                              : <input type="number" className={cell + ' w-16 text-right'} value={s.value} onChange={e => updateStage(s.key, { value: e.target.value })} disabled={!canWrite || stagesLocked} placeholder="0" />}</td>
+                            <td className={`px-3 py-2 text-right font-mono ${stageAmount(s) < 0 ? 'text-red-600 font-bold' : 'text-paper'}`}>{money(stageAmount(s))}</td>
                             <td className="px-2 py-2">
                               {s.status && s.status !== 'pending'
                                 ? <span className={`text-[10px] font-bold uppercase ${s.status === 'paid' ? 'text-emerald-600' : s.status === 'failed' ? 'text-red-600' : 'text-blue-600'}`}>{s.status}</span>

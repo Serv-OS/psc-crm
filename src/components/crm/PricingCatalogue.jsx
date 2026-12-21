@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../../lib/supabase';
+import { defaultStages, stageAmounts, scheduleLabel } from '../../lib/paymentStages';
 
 /* Pricing catalogue — the editable line-item prices that feed the quote estimator.
  * Replaces the legacy inventory/products screen. Changes here change every new quote's
@@ -10,6 +11,7 @@ const TABS = [
   ['materials', 'Install materials'],
   ['demo', 'Demo rates'],
   ['rates', 'Rates & markup'],
+  ['schedule', 'Payment schedule'],
 ];
 
 const money = (v) => `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -20,6 +22,7 @@ export default function PricingCatalogue({ profile }) {
   const [products, setProducts] = useState([]);
   const [materials, setMaterials] = useState([]);
   const [demo, setDemo] = useState([]);
+  const [sched, setSched] = useState([]); // default payment schedule for new staged quotes
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -40,6 +43,7 @@ export default function PricingCatalogue({ profile }) {
     setProducts(p.data || []);
     setMaterials(m.data || []);
     setDemo(d.data || []);
+    setSched(defaultStages(c.data?.default_stages).map((x, i) => ({ ...x, key: i, value: x.value ?? '' })));
     setLoading(false);
   };
 
@@ -68,6 +72,11 @@ export default function PricingCatalogue({ profile }) {
   const save = async () => {
     setSaving(true); setSaved(false);
     const errors = [];
+    if ('default_stages' in config && sched.some(r => !String(r.name || '').trim())) {
+      setSaving(false);
+      alert('Every payment stage needs a name. Name it or remove it, then save.');
+      return;
+    }
 
     const cfg = await supabase.from('quote_config').upsert({
       id: 1,
@@ -76,6 +85,8 @@ export default function PricingCatalogue({ profile }) {
       debris_per_sqft: num(config.debris_per_sqft),
       install_mat_divisor: num(config.install_mat_divisor) || 1000,
       trim_sqft_per_length: num(config.trim_sqft_per_length) || 25,
+      // Only once SQL 093 has added the column; before that the rest still saves.
+      ...('default_stages' in config ? { default_stages: defaultStages(sched) } : {}),
       updated_at: new Date().toISOString(),
     });
     if (cfg.error) errors.push(`Rates: ${cfg.error.message}`);
@@ -227,6 +238,42 @@ export default function PricingCatalogue({ profile }) {
             </div>
           )}
 
+          {tab === 'schedule' && (() => {
+            const ready = 'default_stages' in config;
+            const example = 26694.12;
+            const amounts = stageAmounts(sched, example);
+            const updS = (i, patch) => setSched(sched.map((r, j) => j === i ? { ...r, ...patch } : r));
+            return (
+              <div className="glass-card rounded-2xl p-5 space-y-4 max-w-2xl">
+                <div>
+                  <div className="text-sm font-bold text-paper">Default payment schedule</div>
+                  <div className="text-xs text-muted mt-0.5">Every new staged quote starts with these stages. The quoter can still change them on the quote. Saved quotes keep their own.</div>
+                </div>
+                {!ready && <div className="text-xs text-amber-700 bg-amber/10 rounded-lg px-3 py-2">Run SQL 093 to save changes here. Until then new quotes use the stages shown.</div>}
+                <table className="w-full text-sm">
+                  <thead><tr className="text-[10px] uppercase tracking-wider text-dim">
+                    <th className="text-left py-1">Stage name</th><th className="py-1 w-28">Type</th><th className="text-right py-1 w-24">Value</th><th className="text-right py-1 w-28">On a {money(example)} job</th><th className="w-6"></th>
+                  </tr></thead>
+                  <tbody>
+                    {sched.map((r, i) => (
+                      <tr key={r.key} className="border-t border-bdr/50">
+                        <td className="py-1.5 pr-2"><input className={input} value={r.name} onChange={e => updS(i, { name: e.target.value })} disabled={!canWrite} placeholder="Stage name" /></td>
+                        <td className="py-1.5 pr-2"><select className={input} value={r.basis} onChange={e => updS(i, { basis: e.target.value })} disabled={!canWrite}>
+                          <option value="fixed">Dollars</option><option value="percent">Percent</option><option value="balance">Balance</option></select></td>
+                        <td className="py-1.5 pr-2 text-right">{r.basis === 'balance'
+                          ? <span className="text-xs text-dim">what is left</span>
+                          : <input type="number" min="0" className={input + ' text-right'} value={r.value} onChange={e => updS(i, { value: e.target.value })} disabled={!canWrite} />}</td>
+                        <td className={`py-1.5 text-right font-mono ${amounts[i] < 0 ? 'text-red-600' : 'text-paper'}`}>{money(amounts[i])}</td>
+                        <td className="py-1.5 text-center">{canWrite && sched.length > 1 && <button onClick={() => setSched(sched.filter((_, j) => j !== i))} className="text-red-500">×</button>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {canWrite && <button onClick={() => setSched([...sched, { key: Date.now(), name: '', basis: 'percent', value: '' }])} className="text-xs text-ember font-medium">+ Add stage</button>}
+                <div className="text-[11px] text-dim">The first stage is the deposit, taken when the customer signs. Make the last stage Balance so the stages always add up to the price. Shown on the quote as: {scheduleLabel(defaultStages(sched))}</div>
+              </div>
+            );
+          })()}
           {tab === 'rates' && (
             <div className="glass-card rounded-2xl p-5 space-y-4 max-w-md">
               <div className="text-sm font-bold text-paper">Project rates &amp; default markup</div>
