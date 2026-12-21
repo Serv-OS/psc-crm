@@ -59,7 +59,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
     setGlobalTerms(st.data?.invoice_terms || '');
     setSeller(st.data || {});
     // Staged billing: this invoice's stage + whether a card is on file for the job
-    if (i.data?.stage_id) supabase.from('payment_stages').select('name, status, is_deposit').eq('id', i.data.stage_id).maybeSingle().then(r => setStage(r.data));
+    if (i.data?.stage_id) supabase.from('payment_stages').select('name, status, is_deposit, amount').eq('id', i.data.stage_id).maybeSingle().then(r => setStage(r.data));
     else setStage(null);
     if (i.data?.quote_id) supabase.from('quotes').select('stripe_payment_method_id').eq('id', i.data.quote_id).maybeSingle().then(r => setCardOnFile(!!r.data?.stripe_payment_method_id));
     else setCardOnFile(false);
@@ -194,7 +194,11 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
   const chargeCard = async () => {
     // Stage invoices are charged at their FROZEN schedule amount server-side, so we
     // don't save (and can't change) their lines here. Other invoices save first.
-    const chargeAmount = stage ? Number(inv.total) : total;
+    // What charge-stage will take: the stage amount (or the total), but never more than is still
+    // owed after credit notes and money already in.
+    const base = stage ? Number(stage.amount ?? inv.total) : total;
+    const owed = Math.max(0, Math.round((total - credited - Number(inv.amount_paid || 0)) * 100) / 100);
+    const chargeAmount = Math.min(base, owed);
     if (!confirm(`Charge ${money(chargeAmount)} to the card on file for INV-${inv.invoice_number}?`)) return;
     if (!stage && !(await save())) return;
     setCharging(true);
@@ -212,7 +216,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
         } else alert('Charge failed: ' + (d.error || 'Unknown error'));
         setCharging(false); return;
       }
-      notify(d.status === 'succeeded' ? 'Card charged ✓' : `Charge ${d.status}…`);
+      notify(d.status === 'paid_by_credit' ? 'Paid in full by credit notes' : d.status === 'succeeded' ? 'Card charged ✓' : `Charge ${d.status}…`);
       load();
     } catch (e) { alert('Charge failed: ' + e.message); }
     setCharging(false);

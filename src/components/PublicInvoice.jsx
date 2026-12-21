@@ -48,8 +48,11 @@ export default function PublicInvoice({ token }) {
   // What is left to pay: the total less credit notes less money already received.
   const credits = inv.credits || [];
   const paidSoFar = Number(inv.paid || 0);
+  // No balance field at all (older server): the total, as before. Balance null: it could not be
+  // worked out, so no Pay button; the customer is asked to get in touch.
+  const balanceUnknown = 'balance' in inv && inv.balance == null;
   const balance = inv.balance != null ? Number(inv.balance) : Number(inv.total || 0);
-  const showBalance = credits.length > 0 || paidSoFar > 0;
+  const showBalance = !balanceUnknown && (credits.length > 0 || paidSoFar > 0);
 
   return (
     <Page>
@@ -134,7 +137,11 @@ export default function PublicInvoice({ token }) {
 
         {/* Pay */}
         <div className="px-8 pb-6">
-          {isPaid || balance <= 0 ? (
+          {balanceUnknown && !isPaid ? (
+            <div className="rounded-xl p-4 text-center text-sm text-slate-600 bg-slate-50 border border-slate-200">
+              Contact us to pay{seller.phone ? ` on ${seller.phone}` : ''}{seller.email ? `${seller.phone ? ' or' : ' at'} ${seller.email}` : ''}.
+            </div>
+          ) : isPaid || balance <= 0 ? (
             <div className="rounded-xl p-4 text-center font-semibold" style={{ background: '#ecfdf5', color: '#065f46' }}>
               ✓ Paid{inv.paid_at ? ` on ${fmtDate(inv.paid_at.slice(0, 10))}` : ''} — thank you!
             </div>

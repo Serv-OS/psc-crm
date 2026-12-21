@@ -85,7 +85,7 @@ serve(async (req) => {
       if (stageId) await supabase.from("payment_stages").update({ status: "invoiced" }).eq("id", stageId);
       return json({ error: (e as Error).message }, 500);
     }
-    if (bal.due <= 0 && bal.credited > 0) {
+    if (bal.due <= 0 && bal.credited > 0 && !["draft", "void"].includes(inv.status)) {
       // Credit notes cover what is left: nothing to charge, the invoice is settled.
       await supabase.from("invoices").update({ status: "paid", paid_at: new Date().toISOString() }).eq("id", inv.id);
       if (stageId) await supabase.from("payment_stages").update({ status: "paid" }).eq("id", stageId);

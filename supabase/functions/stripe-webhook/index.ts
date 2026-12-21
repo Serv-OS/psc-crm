@@ -20,6 +20,18 @@ import { ensureInvoiceForQuote, quoteContactEmail } from "../_shared/quoteInvoic
 // the payment intent, else the checkout session). That row is what QuickBooks gets as one Payment,
 // dated the day it came in. A ref already recorded means this money was already counted: stop.
 // If invoice_payments is not there yet (SQL 094 not run) the payment is still marked as before.
+// Money that arrived after the invoice was already paid: kept apart (never sent to QuickBooks as
+// a payment) and a person is asked to refund it or keep it as credit.
+async function flagOverpaid(supabase: any, inv: any, paidAmount: number, ref: string) {
+  const { error: upErr } = await supabase.from("invoice_payments").update({ overpaid: true, note: "Paid again after the invoice was already paid" }).eq("stripe_ref", ref);
+  if (upErr) console.error("overpaid mark failed:", upErr.message);
+  const { error: logErr } = await supabase.from("qbo_sync_log").insert({
+    kind: "invoice", outcome: "attention", crm_type: "invoice", crm_key: inv.id,
+    message: `INV-${inv.invoice_number} was paid again by Stripe (${paidAmount.toFixed(2)}, ${ref}) after it was already paid. Refund it in Stripe, or keep it as credit in QuickBooks.`,
+  });
+  if (logErr) console.error("overpaid flag failed:", logErr.message);
+}
+
 async function markInvoicePaid(supabase: any, invoiceId: string, paidAmount: number, ref: string | null = null) {
   const { data: inv } = await supabase.from("invoices").select("*").eq("id", invoiceId).maybeSingle();
   if (!inv) return;
@@ -29,15 +41,10 @@ async function markInvoicePaid(supabase: any, invoiceId: string, paidAmount: num
     if (ref && paidAmount > 0) {
       const { error: recErr } = await supabase.from("invoice_payments").insert({
         invoice_id: invoiceId, amount: paidAmount, method: "stripe", stripe_ref: ref, received_at: new Date().toISOString(),
-        note: "Paid again after the invoice was already paid",
+        note: "Paid again after the invoice was already paid", overpaid: true,
       });
-      if (!recErr) {
-        const { error: logErr } = await supabase.from("qbo_sync_log").insert({
-          kind: "invoice", outcome: "attention", crm_type: "invoice", crm_key: invoiceId,
-          message: `INV-${inv.invoice_number} was paid again by Stripe (${paidAmount.toFixed(2)}, ${ref}) after it was already paid. Refund it in Stripe, or keep it as credit in QuickBooks.`,
-        });
-        if (logErr) console.error("overpaid flag failed:", logErr.message);
-      } else if (recErr.code !== "23505") console.error("invoice_payments insert failed:", recErr.message);
+      if (!recErr) await flagOverpaid(supabase, inv, paidAmount, ref);
+      else if (recErr.code !== "23505") console.error("invoice_payments insert failed:", recErr.message);
     }
     return inv;
   }
@@ -48,6 +55,18 @@ async function markInvoicePaid(supabase: any, invoiceId: string, paidAmount: num
     if (recErr?.code === "23505") return inv; // this Stripe payment was already recorded
     if (recErr) console.error("invoice_payments insert failed (payment still marked):", recErr.message);
   }
+  // 0.10.3: the add happens in one locked database step (invoice_add_payment), so two webhooks at
+  // once cannot lose a payment. Before SQL 094 the function is not there: the old update runs.
+  const { data: added, error: rpcErr } = await supabase.rpc("invoice_add_payment", { p_invoice: invoiceId, p_amount: paidAmount });
+  if (!rpcErr) {
+    if (added?.why === "already_paid") {
+      // Another payment settled it a moment ago: this one is extra.
+      if (ref && paidAmount > 0) await flagOverpaid(supabase, inv, paidAmount, ref);
+      return inv;
+    }
+    return { ...inv, amount_paid: added?.amount_paid ?? inv.amount_paid, status: added?.paid ? "paid" : inv.status };
+  }
+  if (!["PGRST202", "42883"].includes(rpcErr.code)) console.error("invoice_add_payment failed, using the old update:", rpcErr.message);
   let credited = 0;
   try {
     const { data: cns, error: cnErr } = await supabase.from("credit_notes").select("total").eq("invoice_id", invoiceId).neq("status", "void");

@@ -92,6 +92,9 @@ test('one QuickBooks payment per money event, dated in California, routed by how
   const mixed = paymentEvents({ ...inv, amount_paid: 3000, paid_at: '2026-12-03T07:00:00Z' }, [{ id: 'p1', amount: 1000, method: 'stripe', stripe_ref: 'pi_1', received_at: '2026-12-05T18:00:00Z' }]);
   assert.deepEqual(mixed.map((e) => [e.key, e.amount]), [['legacy-i1', 2000], ['p1', 1000]]);
   assert.deepEqual(paymentEvents({ status: 'sent', total: 10 }, []), []);
+  // An overpayment row is never a QuickBooks payment, and does not hide the legacy money.
+  const over = paymentEvents({ ...inv, amount_paid: 1000 }, [{ id: 'o1', amount: 500, method: 'stripe', overpaid: true, received_at: '2026-12-09T18:00:00Z' }]);
+  assert.deepEqual(over.map((e) => [e.key, e.amount]), [['legacy-i1', 1000]]);
   assert.deepEqual(paymentEvents({ status: 'void', amount_paid: 10 }, [{ id: 'x', amount: 10, method: 'other' }]), []);
 });
 

@@ -179,10 +179,14 @@ create table if not exists public.invoice_payments (
   method       text not null check (method in ('stripe', 'other')),
   received_at  timestamptz not null default now(),
   stripe_ref   text unique,
+  -- Money that came in after the invoice was already paid: never sent to QuickBooks as a
+  -- payment; a "Needs a person" item asks for a refund or for it to be kept as credit.
+  overpaid     boolean not null default false,
   note         text,
   created_by   uuid,
   created_at   timestamptz not null default now()
 );
+alter table public.invoice_payments add column if not exists overpaid boolean not null default false;
 create index if not exists invoice_payments_invoice_idx on public.invoice_payments (invoice_id);
 alter table public.invoice_payments enable row level security;
 drop policy if exists invoice_payments_read on public.invoice_payments;
@@ -207,6 +211,9 @@ begin
   if not found then raise exception 'Invoice not found.'; end if;
   if inv.status = 'paid' then raise exception 'This invoice is already paid.'; end if;
   if inv.status in ('void', 'draft') then raise exception 'Send the invoice before marking it paid.'; end if;
+  if inv.stage_id is not null and exists (select 1 from public.payment_stages where id = inv.stage_id and status = 'charging') then
+    raise exception 'A card charge for this invoice is in progress. Wait a minute, then check before marking it paid.';
+  end if;
   select coalesce(sum(total), 0) into v_credited from public.credit_notes where invoice_id = p_invoice and status <> 'void';
   v_due := greatest(0, round(coalesce(inv.total, 0) - v_credited - coalesce(inv.amount_paid, 0), 2));
   if v_due > 0 then
@@ -223,6 +230,35 @@ begin
 end $$;
 revoke all on function public.invoice_mark_paid(uuid, text) from public, anon;
 grant execute on function public.invoice_mark_paid(uuid, text) to authenticated;
+
+-- Stripe money on an invoice, added under a row lock so two webhooks at once cannot lose one
+-- (server only: the Stripe webhook). Paid once amount_paid plus live credit notes reaches the total.
+create or replace function public.invoice_add_payment(p_invoice uuid, p_amount numeric)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  inv public.invoices%rowtype;
+  v_credited numeric;
+  v_paid numeric;
+  v_full boolean;
+begin
+  select * into inv from public.invoices where id = p_invoice for update;
+  if not found then return jsonb_build_object('ok', false, 'why', 'not_found'); end if;
+  if inv.status = 'paid' then return jsonb_build_object('ok', false, 'why', 'already_paid'); end if;
+  select coalesce(sum(total), 0) into v_credited from public.credit_notes where invoice_id = p_invoice and status <> 'void';
+  v_paid := coalesce(inv.amount_paid, 0) + coalesce(p_amount, 0);
+  v_full := v_paid + v_credited >= coalesce(inv.total, 0) - 0.01;
+  update public.invoices
+     set amount_paid = v_paid,
+         status = case when v_full then 'paid' else status end,
+         paid_at = case when v_full then now() else paid_at end
+   where id = p_invoice;
+  if v_full and inv.stage_id is not null then
+    update public.payment_stages set status = 'paid' where id = inv.stage_id;
+  end if;
+  return jsonb_build_object('ok', true, 'amount_paid', v_paid, 'paid', v_full);
+end $$;
+revoke all on function public.invoice_add_payment(uuid, numeric) from public, anon, authenticated;
+grant execute on function public.invoice_add_payment(uuid, numeric) to service_role;
 grant usage on sequence public.credit_note_number_seq to authenticated;
 
 drop trigger if exists trg_credit_notes_touch on public.credit_notes;
@@ -302,6 +338,6 @@ select
 --   drop trigger trg_quote_job_number on public.quotes; drop function public.set_quote_job_number();
 --   alter table public.quotes drop column job_number;
 --   delete from public.server_settings where key = 'qbo_cron_secret';
---   drop function public.invoice_mark_paid(uuid, text);
+--   drop function public.invoice_mark_paid(uuid, text), public.invoice_add_payment(uuid, numeric);
 --   drop table public.invoice_payments, public.credit_note_lines, public.credit_notes, public.qbo_sync_log, public.qbo_links, public.qbo_settings, public.qbo_connection;
 --   drop sequence public.credit_note_number_seq;

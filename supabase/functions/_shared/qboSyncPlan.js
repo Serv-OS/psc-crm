@@ -213,7 +213,8 @@ export function invoiceBody({ inv, lines, customerId, itemIdOf, test, jobNumber 
  */
 export function paymentEvents(inv, payments) {
   if (!inv || inv.status === 'void' || inv.status === 'draft') return [];
-  const rows = (payments || []).filter((p) => Number(p.amount) > 0);
+  // Overpayments (money after the invoice was already paid) are a person's call, not a Payment.
+  const rows = (payments || []).filter((p) => Number(p.amount) > 0 && !p.overpaid);
   const events = rows.map((p) => ({
     key: String(p.id), amount: round2(p.amount), date: laDate(p.received_at), viaStripe: p.method === 'stripe',
     ref: p.stripe_ref || null,
