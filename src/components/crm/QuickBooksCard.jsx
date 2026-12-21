@@ -22,7 +22,7 @@ const when = (iso) => iso ? new Date(iso).toLocaleString('en-US', { month: 'shor
 const RETURN_WORDS = {
   denied: 'QuickBooks sign in was cancelled.', error: 'QuickBooks sign in failed. Try again.', invalid: 'That QuickBooks sign in link was not valid. Try again.',
   expired: 'The QuickBooks sign in took too long. Try again.', other_user: 'The QuickBooks sign in was started by another user. Start it again yourself.',
-  other_company: 'Refused: records are already linked to a different QuickBooks company.',
+  other_company: 'Refused: CRM records are linked to a different QuickBooks company. To move to this company, use "Forget links" below first.',
 };
 
 export default function QuickBooksCard({ profile }) {
@@ -78,13 +78,25 @@ export default function QuickBooksCard({ profile }) {
   const disconnect = () => { if (confirm('Disconnect QuickBooks? Nothing more is sent until you connect again. Records already in QuickBooks stay there.')) run('disconnect', 'qbo-connect', { action: 'disconnect' }); };
   const loadAccounts = () => run('accounts', 'qbo-sync', { action: 'accounts' }, setAccounts);
   const saveSetting = (patch) => run('settings', 'qbo-sync', { action: 'settings', ...patch });
-  const syncNow = () => run('sync', 'qbo-sync', { action: 'sync_now' }, (d) => setMsg(d.busy ? d.message : `Sync done: ${d.sent?.length || 0} sent${d.errors?.length ? `, ${d.errors.length} failed` : ''}${d.partial ? '. More to send: the next sync carries on.' : '.'}`));
+  const syncNow = () => run('sync', 'qbo-sync', { action: 'sync_now' }, (d) => setMsg(d.busy ? d.message : `Sync done: ${d.sent?.length || 0} sent${d.errors?.length ? `, ${d.errors.length} failed` : ''}${d.attention?.length ? `, ${d.attention.length} need a person` : ''}${d.partial ? '. More to send: press Sync now again.' : '.'}`));
   const syncProducts = () => run('products', 'qbo-sync', { action: 'sync_products' }, (d) => setMsg(`${d.items} of ${d.of} items are in QuickBooks${d.made?.length ? ` (${d.made.length} new)` : ''}.${d.errors?.length ? ` Failed: ${d.errors.join('; ')}` : ''}`));
+  const resolve = (logId) => run('resolve', 'qbo-sync', { action: 'resolve', logId });
+  const forgetLinks = () => {
+    const t = prompt('This forgets which CRM records are in QuickBooks, so the next sync makes (or finds) them all again in the company you connect.\n\nOnly do this to move to a DIFFERENT QuickBooks company. Type FORGET to go on.');
+    if (t !== 'FORGET') return;
+    run('forget', 'qbo-connect', { action: 'forget_links', confirm: 'FORGET' }, () => setMsg('Links forgotten. Connect the new company.'));
+  };
   const retry = (linkId) => run('retry', 'qbo-sync', { action: 'retry', linkId }, (d) => setMsg(`Tried again: ${d.sent?.length || 0} sent${d.errors?.length ? `, ${d.errors.length} still failing` : ''}.`));
   const cleanTests = () => {
     const n = sync?.test?.count || 0;
-    if (!confirm(`Delete the ${n} test records from QuickBooks?\n\nInvoices, payments and credit notes are deleted. Customers, jobs and items are made inactive (QuickBooks cannot delete them).\n\nThe test invoices stay in the CRM and are not sent again.`)) return;
-    run('clean', 'qbo-sync', { action: 'delete_test_records' }, (d) => setMsg(d.busy ? d.message : `${d.deleted} deleted, ${d.inactive} made inactive${d.errors?.length ? `. Failed: ${d.errors.join('; ')}` : ''}${d.left ? `. ${d.left} left.` : '.'}`));
+    if (!confirm(`Delete the ${n} test records from QuickBooks?\n\nInvoices, payments and credit notes are deleted. Customers, jobs and items are made inactive (QuickBooks cannot delete them).\n\nFIRST void (or delete) your test invoices in the CRM and switch test mode off. A CRM invoice that is still live is sent again at the next sync.`)) return;
+    run('clean', 'qbo-sync', { action: 'delete_test_records' }, (d) => setMsg(d.busy ? d.message : [
+      `${d.deleted} deleted, ${d.inactive} made inactive.`,
+      d.blocked?.length ? `Not deleted (a real record hangs off it): ${d.blocked.join(', ')}.` : '',
+      d.stillLive?.length ? `Still live in the CRM, so they will be sent again: ${d.stillLive.join(', ')}. Void them in the CRM.` : '',
+      d.errors?.length ? `Failed: ${d.errors.join('; ')}` : '',
+      d.left ? `${d.left} test records left.` : '',
+    ].filter(Boolean).join(' ')));
   };
 
   if (!canSend) return null;
@@ -139,6 +151,7 @@ export default function QuickBooksCard({ profile }) {
         ))}
         {isOwner && conn?.error && <div className="text-sm text-red-600">{conn.error}</div>}
         {!isOwner && !connected && <div className="text-sm text-dim">Not connected. Ask an owner to connect QuickBooks.</div>}
+        {isOwner && conn && !conn.error && !connected && <button onClick={forgetLinks} disabled={!!busy} className="text-[11px] text-dim hover:text-red-600">Moving to a different QuickBooks company? Forget links</button>}
 
         {connected && sync && !sync.error && (
           <>
@@ -207,6 +220,21 @@ export default function QuickBooksCard({ profile }) {
               <button onClick={syncNow} disabled={!!busy} className="btn-glass px-4 py-2 rounded-xl text-sm font-semibold disabled:opacity-50">{busy === 'sync' ? 'Syncing…' : 'Sync now'}</button>
             </div>
 
+            {!s.auto_sync && <div className="text-sm px-3 py-2 rounded-xl bg-card border border-bdr text-muted">Automatic sync is off: nothing is sent until you press Sync now or switch on "Sync every 15 minutes".</div>}
+
+            {/* Things a person must do in QuickBooks */}
+            {sync.attention?.length > 0 && (
+              <div className="space-y-1.5">
+                <span className={label}>Needs a person ({sync.attention.length})</span>
+                {sync.attention.map((a) => (
+                  <div key={a.id} className="flex items-start gap-2 p-2 rounded-xl text-sm bg-amber-50 border border-amber-200">
+                    <div className="flex-1 min-w-0 text-amber-900">{a.message}<div className="text-[11px] text-amber-700">{when(a.at)}</div></div>
+                    {isOwner && <button onClick={() => resolve(a.id)} disabled={!!busy} className="text-xs text-amber-800 font-semibold shrink-0">Done</button>}
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Failed records */}
             {sync.errors?.length > 0 && (
               <div className="space-y-1.5">
@@ -231,7 +259,7 @@ export default function QuickBooksCard({ profile }) {
             {showLog && (
               <div className="max-h-64 overflow-y-auto space-y-1 text-xs">
                 {(sync.recent || []).map((r, i) => (
-                  <div key={i} className="flex gap-2"><span className="text-dim shrink-0 w-28">{when(r.at)}</span><span className={r.outcome === 'error' ? 'text-red-600' : 'text-paper'}>{r.message}</span></div>
+                  <div key={i} className="flex gap-2"><span className="text-dim shrink-0 w-28">{when(r.at)}</span><span className={r.outcome === 'error' ? 'text-red-600' : r.outcome === 'attention' ? 'text-amber-700' : 'text-paper'}>{r.message}</span></div>
                 ))}
                 {!sync.recent?.length && <div className="text-dim">Nothing yet.</div>}
               </div>

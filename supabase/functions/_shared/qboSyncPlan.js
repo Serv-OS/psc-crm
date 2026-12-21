@@ -12,7 +12,9 @@
 //   money received      -> Payment against that invoice (Stripe to the Stripe clearing
 //                          account, anything else to Undeposited Funds)
 //   credit note         -> CreditMemo on the job, then applied to its invoice with a $0 Payment
-// A record is sent again only when what would be sent changes (sentHash).
+// A record is sent again only when what would be sent changes (hashOf). Every record carries a
+// marker in its private note ("[crm:inv:<id>]") so a create whose reply was lost is found and
+// adopted instead of made twice.
 
 export const TEST_MARK = 'CRM TEST';
 export const STAGE_ITEM = 'Contract stage payment';
@@ -50,9 +52,45 @@ export function jobName(jobNumber, loc) {
 
 export const note = (test, text) => (test ? `${TEST_MARK} · ${text}` : text).slice(0, 4000);
 
-export function customerBody(contact, test) {
+/** The marker that ties a QuickBooks record to its CRM record. */
+export const marker = (kind, id) => `[crm:${kind}:${id}]`;
+/** The QuickBooks row carrying this marker, if any (a lost create to adopt). */
+export const adoptByMarker = (rows, mark) => (rows || []).find((r) => String(r?.PrivateNote || '').includes(mark)) || null;
+
+/** A date as the calendar day in California (PSC's books), YYYY-MM-DD. */
+export function laDate(v) {
+  if (!v) return null;
+  const s = String(v);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 10);
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+}
+
+// ── Customers ────────────────────────────────────────────────────────────────
+const sameEmail = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+/** A name for a second person with the same name: "John Smith (CRM 1a2b)". */
+export const suffixedName = (name, id) => cleanName(`${cleanName(name, 85)} (CRM ${String(id || '').replace(/-/g, '').slice(0, 4)})`, 100);
+
+/**
+ * Which QuickBooks customer is this contact? byEmail / byName: Customer rows (jobs are ignored).
+ * Email wins. A name match is only the same person when the emails agree (or neither has one);
+ * otherwise a new customer is made under a suffixed name.
+ */
+export function matchCustomer(contact, byEmail, byName) {
+  const people = (rows) => (rows || []).filter((r) => !r.Job);
+  const e = contact?.email ? people(byEmail).find((r) => sameEmail(r.PrimaryEmailAddr?.Address, contact.email)) : null;
+  if (e) return { match: e };
+  const n = people(byName)[0];
+  if (!n) return { match: null, name: personName(contact) };
+  const theirs = n.PrimaryEmailAddr?.Address || '';
+  if (sameEmail(theirs, contact?.email)) return { match: n };
+  return { match: null, name: suffixedName(personName(contact), contact?.id) };
+}
+
+export function customerBody(contact, test, displayName) {
   const b = {
-    DisplayName: personName(contact),
+    DisplayName: displayName || personName(contact),
     Notes: note(test, 'From the PSC CRM'),
   };
   if (contact?.first_name) b.GivenName = cleanName(contact.first_name, 100);
@@ -107,17 +145,27 @@ export function invoiceReady(inv, lines, startDate) {
   if (inv.status === 'draft') return { send: false, why: 'draft' };
   if (inv.status === 'void') return { send: false, why: 'void' };
   if (startDate && inv.issue_date && String(inv.issue_date) < String(startDate)) return { send: false, why: 'before_start' };
-  const real = (lines || []).filter((l) => cleanName(l.name));
+  const real = realLines(lines);
   if (!real.length) return { send: false, why: 'no_lines' };
   if (round2(inv.tax_amount) > 0 || real.some((l) => Number(l.tax_rate) > 0)) {
     return { send: false, why: 'taxed', error: 'This invoice has sales tax. Sending taxed invoices to QuickBooks is not built yet (PSC charges 0%).' };
   }
+  const lt = linesTotal(lines);
+  if (inv.total != null && Math.abs(lt - round2(inv.total)) > 0.011) {
+    return { send: false, why: 'total_mismatch', error: `The lines add up to ${lt.toFixed(2)} but the invoice total is ${round2(inv.total).toFixed(2)}. Open the invoice and save it, then sync.` };
+  }
   return { send: true };
 }
 
+/** Quantity as typed: blank means 1, 0 means the line is left out. */
+export const lineQty = (l) => (l?.qty === null || l?.qty === undefined || l?.qty === '' ? 1 : Number(l.qty));
+const realLines = (lines) => (lines || []).filter((l) => cleanName(l.name) && Number.isFinite(lineQty(l)) && lineQty(l) !== 0);
+/** What QuickBooks will total: each line rounded to the cent, then added. */
+export const linesTotal = (lines) => round2(realLines(lines).reduce((s, l) => s + round2(lineQty(l) * (Number(l.unit_price) || 0)), 0));
+
 export function salesLines(lines, itemIdOf, isStage) {
-  return (lines || []).filter((l) => cleanName(l.name)).sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0)).map((l) => {
-    const qty = Number(l.qty) || 1;
+  return realLines(lines).sort((a, b) => (a.sort ?? 0) - (b.sort ?? 0)).map((l) => {
+    const qty = lineQty(l);
     const unit = Number(l.unit_price) || 0;
     const name = itemNameForLine(l, isStage);
     const desc = isStage ? [l.name, l.description].filter(Boolean).join(' · ') : (l.description || l.name || '');
@@ -139,7 +187,7 @@ export function invoiceBody({ inv, lines, customerId, itemIdOf, test, jobNumber 
     DocNumber: docNumber('', inv.invoice_number),
     TxnDate: inv.issue_date,
     Line: salesLines(lines, itemIdOf, isStage),
-    PrivateNote: note(test, `PSC CRM invoice INV-${inv.invoice_number}${jobNumber ? `, job ${jobNumber}` : ''}`),
+    PrivateNote: note(test, `PSC CRM invoice INV-${inv.invoice_number}${jobNumber ? `, job ${jobNumber}` : ''} ${marker('inv', inv.id)}`),
   };
   if (inv.due_date) b.DueDate = inv.due_date;
   if (inv.notes) b.CustomerMemo = { value: String(inv.notes).slice(0, 1000) };
@@ -147,28 +195,43 @@ export function invoiceBody({ inv, lines, customerId, itemIdOf, test, jobNumber 
   return b;
 }
 
-/** The money received on an invoice, or null. */
-export function paymentPlan(inv) {
-  if (!inv || inv.status === 'void' || inv.status === 'draft') return null;
-  const paid = inv.amount_paid != null ? Number(inv.amount_paid) : (inv.status === 'paid' ? Number(inv.total) : 0);
-  const amount = round2(paid);
-  if (!(amount > 0)) return null;
-  const date = String(inv.paid_at || inv.issue_date || '').slice(0, 10);
-  return { amount, date, viaStripe: !!(inv.stripe_payment_intent || inv.stripe_checkout_id) };
+/**
+ * The money events on an invoice, each its own QuickBooks Payment. payments: invoice_payments rows
+ * for this invoice (written when the money was recorded, with how it was paid). An invoice paid
+ * before that table existed, with no rows, is one event for its amount_paid.
+ */
+export function paymentEvents(inv, payments) {
+  if (!inv || inv.status === 'void' || inv.status === 'draft') return [];
+  const rows = (payments || []).filter((p) => Number(p.amount) > 0);
+  if (rows.length) {
+    return rows.map((p) => ({
+      key: String(p.id), amount: round2(p.amount), date: laDate(p.received_at), viaStripe: p.method === 'stripe',
+      ref: p.stripe_ref || null,
+    })).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  }
+  const paid = round2(inv.amount_paid != null ? inv.amount_paid : 0);
+  if (!(paid > 0)) return [];
+  return [{ key: `legacy-${inv.id}`, amount: paid, date: laDate(inv.paid_at || inv.issue_date), viaStripe: !!inv.stripe_payment_intent, ref: inv.stripe_payment_intent || null }];
 }
 
-export function paymentBody({ inv, plan, customerId, invoiceQboId, stripeAccountId, test }) {
+/** What is still owed: total less live credit notes less money already received. Never below 0. */
+export function amountDue(total, credits, paid) {
+  const c = (credits || []).filter((x) => x.status !== 'void').reduce((s, x) => s + (Number(x.total) || 0), 0);
+  return Math.max(0, round2((Number(total) || 0) - c - (Number(paid) || 0)));
+}
+
+export function paymentBody({ inv, ev, customerId, invoiceQboId, stripeAccountId, test }) {
   const b = {
     CustomerRef: { value: String(customerId) },
-    TotalAmt: plan.amount,
-    TxnDate: plan.date,
-    PrivateNote: note(test, `PSC CRM payment for INV-${inv.invoice_number}${plan.viaStripe ? ' (Stripe)' : ''}`),
-    Line: [{ Amount: plan.amount, LinkedTxn: [{ TxnId: String(invoiceQboId), TxnType: 'Invoice' }] }],
+    TotalAmt: ev.amount,
+    TxnDate: ev.date,
+    PrivateNote: note(test, `PSC CRM payment for INV-${inv.invoice_number}${ev.viaStripe ? ' (Stripe)' : ''} ${marker('pay', ev.key)}`),
+    Line: [{ Amount: ev.amount, LinkedTxn: [{ TxnId: String(invoiceQboId), TxnType: 'Invoice' }] }],
   };
   // Stripe money waits in its own clearing account until the payout reaches the bank.
   // Anything else goes to Undeposited Funds, QuickBooks' own default when no account is named.
-  if (plan.viaStripe && stripeAccountId) b.DepositToAccountRef = { value: String(stripeAccountId) };
-  const ref = String(inv.stripe_payment_intent || '').slice(-21);
+  if (ev.viaStripe && stripeAccountId) b.DepositToAccountRef = { value: String(stripeAccountId) };
+  const ref = String(ev.ref || '').slice(-21);
   if (ref) b.PaymentRefNum = ref;
   return b;
 }
@@ -179,18 +242,18 @@ export function creditMemoBody({ cn, lines, customerId, itemIdOf, test, invoiceN
     DocNumber: docNumber('CN-', cn.credit_number),
     TxnDate: cn.issue_date,
     Line: salesLines(lines, itemIdOf, false),
-    PrivateNote: note(test, `PSC CRM credit note CN-${cn.credit_number}${invoiceNumber ? ` for INV-${invoiceNumber}` : ''}${cn.reason ? `: ${cn.reason}` : ''}`),
+    PrivateNote: note(test, `PSC CRM credit note CN-${cn.credit_number}${invoiceNumber ? ` for INV-${invoiceNumber}` : ''}${cn.reason ? `: ${cn.reason}` : ''} ${marker('cn', cn.id)}`),
   };
 }
 
 /** Applying a credit memo to an invoice is a $0 Payment that links both. */
-export function creditApplyBody({ customerId, invoiceQboId, creditQboId, amount, date, test, label }) {
+export function creditApplyBody({ customerId, invoiceQboId, creditQboId, amount, date, test, label, key }) {
   const a = round2(amount);
   return {
     CustomerRef: { value: String(customerId) },
     TotalAmt: 0,
     TxnDate: date,
-    PrivateNote: note(test, `PSC CRM ${label}`),
+    PrivateNote: note(test, `PSC CRM ${label}${key ? ` ${marker('ca', key)}` : ''}`),
     Line: [
       { Amount: a, LinkedTxn: [{ TxnId: String(invoiceQboId), TxnType: 'Invoice' }] },
       { Amount: a, LinkedTxn: [{ TxnId: String(creditQboId), TxnType: 'CreditMemo' }] },
@@ -215,20 +278,30 @@ function stable(v) {
   return JSON.stringify(v ?? null);
 }
 
-/** Intuit's repeat guard id (at most 50 characters). */
-export const requestId = (code, key, hash) => `${code}-${key}-${hash}`.slice(0, 50);
+/** Intuit's repeat guard id for a create: from the CRM record only, so a retry after a lost
+ * reply is the same request even if the record was edited in between (at most 50 characters). */
+export const requestId = (code, key) => `${code}-${key}`.slice(0, 50);
 
 // ── Test records ─────────────────────────────────────────────────────────────
 const TXN_ORDER = ['credit_apply', 'payment', 'credit_note', 'invoice'];
 const MASTER_ORDER = ['job', 'customer', 'item'];
 
-/** Clean up order: payments first, then credit memos, then invoices; then jobs before customers, then items. */
+/**
+ * Clean up order: credit applies and payments first, then credit memos, then invoices; then jobs
+ * before customers, then items. A test invoice (or credit memo) with a REAL record hanging off it
+ * is never deleted: it is listed in blocked for a person.
+ */
 export function cleanupPlan(links) {
-  const live = (links || []).filter((l) => l.test && l.qbo_id && l.state !== 'test_removed');
+  const all = links || [];
+  const live = all.filter((l) => l.test && l.qbo_id && l.state !== 'test_removed');
+  const realChildOf = new Set(all.filter((l) => !l.test && l.qbo_id && l.parent_key && !['voided', 'test_removed'].includes(l.state)).map((l) => String(l.parent_key)));
   const rank = (order) => (l) => { const i = order.indexOf(l.crm_type); return i < 0 ? 99 : i; };
   const byRank = (order) => (a, b) => rank(order)(a) - rank(order)(b);
+  const txns = live.filter((l) => TXN_ORDER.includes(l.crm_type));
+  const isBlocked = (l) => ['invoice', 'credit_note'].includes(l.crm_type) && realChildOf.has(String(l.crm_key));
   return {
-    deletes: live.filter((l) => TXN_ORDER.includes(l.crm_type)).sort(byRank(TXN_ORDER)),
+    deletes: txns.filter((l) => !isBlocked(l)).sort(byRank(TXN_ORDER)),
+    blocked: txns.filter(isBlocked),
     deactivate: live.filter((l) => MASTER_ORDER.includes(l.crm_type)).sort(byRank(MASTER_ORDER)),
   };
 }

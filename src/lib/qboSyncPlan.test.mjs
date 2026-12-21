@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   STAGE_ITEM, round2, cleanName, qboEsc, personName, jobName, customerBody, jobBody, itemBody,
-  itemNameForLine, itemKey, invoiceReady, invoiceBody, paymentPlan, paymentBody, creditMemoBody,
-  creditApplyBody, hashOf, requestId, cleanupPlan, testSummary,
+  itemNameForLine, itemKey, invoiceReady, invoiceBody, paymentEvents, paymentBody, creditMemoBody,
+  creditApplyBody, hashOf, requestId, cleanupPlan, testSummary, laDate, matchCustomer, suffixedName,
+  marker, adoptByMarker, amountDue, linesTotal, lineQty,
 } from '../../supabase/functions/_shared/qboSyncPlan.js';
 
 test('names QuickBooks accepts', () => {
@@ -62,24 +63,78 @@ test('worked example: $1,000 deposit invoice on job 1094, paid by Stripe', () =>
   assert.match(body.Line[0].Description, /Deposit due on acceptance/);
   assert.match(body.PrivateNote, /^CRM TEST · PSC CRM invoice INV-1100, job 1094/);
 
-  const plan = paymentPlan(inv);
-  assert.deepEqual(plan, { amount: 1000, date: '2026-12-21', viaStripe: true });
-  const pay = paymentBody({ inv, plan, customerId: '88', invoiceQboId: '501', stripeAccountId: '140', test: false });
+  assert.match(body.PrivateNote, /\[crm:inv:/);
+  const [ev] = paymentEvents(inv, []);
+  assert.equal(ev.amount, 1000);
+  assert.equal(ev.viaStripe, true);
+  const pay = paymentBody({ inv, ev, customerId: '88', invoiceQboId: '501', stripeAccountId: '140', test: false });
   assert.equal(pay.TotalAmt, 1000);
   assert.deepEqual(pay.DepositToAccountRef, { value: '140' });
   assert.deepEqual(pay.Line[0].LinkedTxn, [{ TxnId: '501', TxnType: 'Invoice' }]);
   assert.equal(pay.PaymentRefNum.length <= 21, true);
 });
 
-test('money received outside Stripe goes to Undeposited Funds (no account named)', () => {
-  const inv = { invoice_number: 5, status: 'paid', total: 250.005, amount_paid: null, issue_date: '2026-12-20' };
-  const plan = paymentPlan(inv);
-  assert.equal(plan.viaStripe, false);
-  assert.equal(plan.amount, 250.01);
-  const pay = paymentBody({ inv, plan, customerId: '1', invoiceQboId: '2', stripeAccountId: '140', test: false });
+test('one QuickBooks payment per money event, dated in California, routed by how it was paid', () => {
+  const inv = { id: 'i1', invoice_number: 5, status: 'paid', total: 3000, amount_paid: 3000, issue_date: '2026-11-01', stripe_checkout_id: 'cs_old' };
+  const evs = paymentEvents(inv, [
+    { id: 'p2', amount: 2000, method: 'other', received_at: '2026-12-10T18:00:00Z' },
+    { id: 'p1', amount: 1000, method: 'stripe', stripe_ref: 'pi_123', received_at: '2026-12-02T06:30:00Z' },
+  ]);
+  assert.deepEqual(evs.map((e) => [e.key, e.amount, e.date, e.viaStripe]), [['p1', 1000, '2026-12-01', true], ['p2', 2000, '2026-12-10', false]]);
+  const pay = paymentBody({ inv, ev: evs[1], customerId: '1', invoiceQboId: '2', stripeAccountId: '140', test: false });
   assert.equal(pay.DepositToAccountRef, undefined);
-  assert.equal(paymentPlan({ status: 'sent', total: 10 }), null);
-  assert.equal(paymentPlan({ status: 'void', amount_paid: 10 }), null);
+  assert.equal(pay.TxnDate, '2026-12-10');
+  assert.match(pay.PrivateNote, /\[crm:pay:p2\]/);
+  // An invoice paid before the payments table: one legacy event, Stripe only if a payment intent is on it.
+  const legacy = paymentEvents({ ...inv, paid_at: '2026-12-03T07:00:00Z' }, []);
+  assert.deepEqual(legacy.map((e) => [e.key, e.amount, e.date, e.viaStripe]), [['legacy-i1', 3000, '2026-12-02', false]]);
+  assert.deepEqual(paymentEvents({ status: 'sent', total: 10 }, []), []);
+  assert.deepEqual(paymentEvents({ status: 'void', amount_paid: 10 }, [{ id: 'x', amount: 10, method: 'other' }]), []);
+});
+
+test('paid dates are the California day', () => {
+  assert.equal(laDate('2026-12-22T05:00:00Z'), '2026-12-21');
+  assert.equal(laDate('2026-12-22T09:00:00Z'), '2026-12-22');
+  assert.equal(laDate('2026-12-22'), '2026-12-22');
+  assert.equal(laDate(null), null);
+});
+
+test('what is owed: total less live credit notes less money in', () => {
+  assert.equal(amountDue(1000, [{ total: 200, status: 'issued' }, { total: 50, status: 'void' }], 300), 500);
+  assert.equal(amountDue(100, [{ total: 150, status: 'issued' }], 0), 0);
+});
+
+test('lines: qty 0 is left out, blank is 1, totals must agree', () => {
+  assert.equal(lineQty({ qty: null }), 1);
+  assert.equal(lineQty({ qty: 0 }), 0);
+  const lines = [{ name: 'Siding', qty: 2, unit_price: 100.005 }, { name: 'Trim', qty: 0, unit_price: 50 }];
+  assert.equal(linesTotal(lines), 200.01);
+  const body = invoiceBody({ inv: { id: 'a', invoice_number: 1, issue_date: '2026-12-21' }, lines, customerId: '1', itemIdOf: () => '9', test: false });
+  assert.equal(body.Line.length, 1);
+  assert.equal(invoiceReady({ status: 'sent', issue_date: '2026-12-21', total: 200.01 }, lines, '2026-12-01').send, true);
+  const bad = invoiceReady({ status: 'sent', issue_date: '2026-12-21', total: 250 }, lines, '2026-12-01');
+  assert.equal(bad.why, 'total_mismatch');
+  assert.equal(invoiceReady({ status: 'sent', issue_date: '2026-12-21' }, [{ name: 'x', qty: 0, unit_price: 5 }], '2026-12-01').why, 'no_lines');
+});
+
+test('customer match: email first; same name, other email is a new suffixed customer', () => {
+  const contact = { id: '1a2b3c4d-0000', first_name: 'John', last_name: 'Smith', email: 'john@a.com' };
+  const other = { Id: '7', DisplayName: 'John Smith', PrimaryEmailAddr: { Address: 'john@b.com' } };
+  const same = { Id: '8', DisplayName: 'J Smith', PrimaryEmailAddr: { Address: 'JOHN@a.com' } };
+  assert.equal(matchCustomer(contact, [same], [other]).match.Id, '8');
+  const r = matchCustomer(contact, [], [other]);
+  assert.equal(r.match, null);
+  assert.equal(r.name, 'John Smith (CRM 1a2b)');
+  assert.equal(matchCustomer(contact, [], [{ ...other, PrimaryEmailAddr: { Address: 'john@a.com' } }]).match.Id, '7');
+  assert.equal(matchCustomer({ ...contact, email: null }, [], [{ Id: '9', DisplayName: 'John Smith' }]).match.Id, '9');
+  assert.equal(matchCustomer(contact, [{ ...same, Job: true }], []).match, null);
+  assert.equal(suffixedName('x'.repeat(120), 'abcd-ef').length <= 100, true);
+});
+
+test('a lost create is found by its marker', () => {
+  const m = marker('inv', 'abc');
+  assert.equal(adoptByMarker([{ Id: '1', PrivateNote: 'other' }, { Id: '2', PrivateNote: `PSC CRM invoice INV-1 ${m}` }], m).Id, '2');
+  assert.equal(adoptByMarker([{ Id: '1', PrivateNote: '[crm:inv:abcd]' }], m), null);
 });
 
 test('credit note and applying it', () => {
@@ -97,7 +152,8 @@ test('a change is seen by its hash, key order does not matter', () => {
   assert.equal(hashOf({ a: 1, b: [1, 2] }), hashOf({ b: [1, 2], a: 1 }));
   assert.notEqual(hashOf({ a: 1 }), hashOf({ a: 2 }));
   assert.equal(hashOf({ a: 1 }).length, 16);
-  assert.ok(requestId('in', '0b6f6d1e-1c1a-4c47-9f3f-6d3b1b2a9c10', 'abcdef12').length <= 50);
+  assert.ok(requestId('in', '0b6f6d1e-1c1a-4c47-9f3f-6d3b1b2a9c10').length <= 50);
+  assert.equal(requestId('in', 'k'), 'in-k');
 });
 
 test('test records: delete order and the 3 day warning', () => {
@@ -120,4 +176,16 @@ test('test records: delete order and the 3 day warning', () => {
   assert.equal(s.overdue, true);
   assert.equal(testSummary(links, Date.parse('2026-12-19T12:00:00Z')).overdue, false);
   assert.equal(round2(0.1 + 0.2), 0.3);
+});
+
+test('cleanup never deletes a test invoice that has a real payment on it', () => {
+  const links = [
+    { crm_type: 'invoice', crm_key: 'A', test: true, qbo_id: '1', state: 'ok' },
+    { crm_type: 'payment', crm_key: 'pA', parent_key: 'A', test: false, qbo_id: '2', state: 'ok' },
+    { crm_type: 'invoice', crm_key: 'B', test: true, qbo_id: '3', state: 'ok' },
+    { crm_type: 'payment', crm_key: 'pB', parent_key: 'B', test: true, qbo_id: '4', state: 'ok' },
+  ];
+  const plan = cleanupPlan(links);
+  assert.deepEqual(plan.blocked.map((l) => l.crm_key), ['A']);
+  assert.deepEqual(plan.deletes.map((l) => l.crm_key), ['pB', 'B']);
 });

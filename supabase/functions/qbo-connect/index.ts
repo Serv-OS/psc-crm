@@ -8,6 +8,8 @@
 //                                                 exchanged once and the tokens stored sealed
 //     disconnect                               -> revoke at Intuit and forget the tokens (links are kept,
 //                                                 so reconnecting the same company carries on)
+//     forget_links { confirm: 'FORGET' }       -> while disconnected: forget every link, to move to
+//                                                 a different QuickBooks company
 //   GET ?code&state&realmId -> Intuit's redirect: straight back to the CRM's Settings page with the code.
 //                              Nothing is stored here; the signed in owner finishes it (oauth_finish).
 //
@@ -95,16 +97,23 @@ async function oauthFinish(req: Request, body: any): Promise<Response> {
       await revokeToken(environment, t.refresh_token);
       return json({ ok: false, result: 'invalid' });
     }
-    const { data: prev } = await sb.from('qbo_connection').select('realm_id,environment').eq('id', 1).maybeSingle();
-    if (prev && (prev.realm_id !== realmId || prev.environment !== environment)) {
-      // A different company: records already linked belong to the old one. Refuse rather than
-      // send updates for one company's ids into another.
-      const { count } = await sb.from('qbo_links').select('id', { count: 'exact', head: true }).not('qbo_id', 'is', null);
-      if (count) {
-        await revokeToken(environment, t.refresh_token);
-        await log('connect', 'error', `Refused: ${count} CRM records are linked to another QuickBooks company (${prev.realm_id}).`, who.userId);
-        return json({ ok: false, result: 'other_company' });
-      }
+    // The company the CRM's links belong to is kept in qbo_settings, and survives a disconnect.
+    // A DIFFERENT company is refused while records are linked, so one company's ids are never
+    // sent into another. (An owner can clear the links first: action forget_links.)
+    const st = await sb.from('qbo_settings').select('last_realm_id,last_environment').eq('id', 1).maybeSingle();
+    if (st.error) throw new Error(st.error.message);
+    const lastRealm = st.data?.last_realm_id || null;
+    const sameCompany = !lastRealm || (lastRealm === realmId && (st.data?.last_environment || environment) === environment);
+    // Links stamped with another company, or (when the kept company differs) any link at all.
+    let q = sb.from('qbo_links').select('id', { count: 'exact', head: true }).not('qbo_id', 'is', null);
+    q = sameCompany ? q.not('realm_id', 'is', null).neq('realm_id', realmId) : q;
+    const linked = await q;
+    if (linked.error) throw new Error(linked.error.message);
+    const otherLinks = linked.count || 0;
+    if (otherLinks) {
+      await revokeToken(environment, t.refresh_token);
+      await log('connect', 'error', `Refused: ${otherLinks} CRM records are linked to another QuickBooks company (${lastRealm || 'unknown'}).`, who.userId);
+      return json({ ok: false, result: 'other_company' });
     }
     const fields = await sealedTokenFields(t, QBO_SCOPES);
     const row = {
@@ -113,6 +122,8 @@ async function oauthFinish(req: Request, body: any): Promise<Response> {
     };
     const { error } = await sb.from('qbo_connection').upsert(row, { onConflict: 'id' });
     if (error) throw new Error(error.message);
+    const se = await sb.from('qbo_settings').update({ last_realm_id: realmId, last_environment: environment }).eq('id', 1);
+    if (se.error) throw new Error(se.error.message);
     await log('connect', 'ok', `Connected to ${facts.company_name || realmId} (${environment}).`, who.userId);
     return json({ ok: true, result: 'connected', companyName: facts.company_name });
   } catch (e) {
@@ -196,6 +207,20 @@ Deno.serve(async (req) => {
       await sb.from('qbo_connection').delete().eq('id', 1);
       await log('disconnect', 'ok', `Disconnected from ${conn.company_name || conn.realm_id}${revoked ? '' : ' (QuickBooks did not confirm the revoke)'}.`, who.userId);
       return json({ ok: true, revoked });
+    }
+
+    if (body.action === 'forget_links') {
+      // Only to move the CRM to a different QuickBooks company: every link is forgotten, so the
+      // next sync makes (or finds) everything again in whichever company is connected.
+      if (body.confirm !== 'FORGET') return json({ error: 'Type FORGET to confirm.' }, 400);
+      const { data: conn } = await sb.from('qbo_connection').select('id').eq('id', 1).maybeSingle();
+      if (conn) return json({ error: 'Disconnect QuickBooks first.' }, 400);
+      const d = await sb.from('qbo_links').delete().not('id', 'is', null);
+      if (d.error) return json({ error: d.error.message }, 400);
+      const u = await sb.from('qbo_settings').update({ last_realm_id: null, last_environment: null }).eq('id', 1);
+      if (u.error) return json({ error: u.error.message }, 400);
+      await log('forget_links', 'ok', 'All QuickBooks links were forgotten (to connect a different company).', who.userId);
+      return json({ ok: true });
     }
 
     return json({ error: 'Unknown action' }, 400);

@@ -168,9 +168,19 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
     setPdfBusy(false);
   };
 
+  // Money received outside Stripe. What is still owed (total less credit notes less money already
+  // in) is recorded as one payment, with how it came in; QuickBooks gets it as one Payment.
   const markPaid = async () => {
-    if (!confirm('Mark this invoice as paid (received outside Stripe)?')) return;
-    if (await save({ status: 'paid', paid_at: new Date().toISOString(), amount_paid: total })) qboPush('invoice', invoiceId);
+    const already = Number(inv.amount_paid || 0);
+    const due = Math.max(0, Math.round((total - credited - already) * 100) / 100);
+    const how = prompt(`Mark INV-${inv.invoice_number} paid outside Stripe.\n\nAmount received: ${money(due)}${credited ? ` (after ${money(credited)} of credit notes)` : ''}.\n\nHow was it paid? For example: check 1234, bank transfer, financing.`, '');
+    if (how == null) return;
+    if (due > 0) {
+      const { error } = await supabase.from('invoice_payments').insert({ invoice_id: invoiceId, amount: due, method: 'other', note: how.trim() || null, created_by: profile.id });
+      // Before SQL 094 the table is not there: the invoice is still marked paid, as before.
+      if (error && error.code !== '42P01' && error.code !== 'PGRST205') { alert(error.message); return; }
+    }
+    if (await save({ status: 'paid', paid_at: new Date().toISOString(), amount_paid: already + due })) qboPush('invoice', invoiceId);
     notify('Marked paid');
   };
   // Charge the card captured at contract signing (off-session). The webhook
@@ -225,7 +235,8 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
     }).select('*').single();
     if (error) { alert(error.message); return; }
     const { error: lErr } = await supabase.from('credit_note_lines').insert({ credit_note_id: cn.id, name: 'Credit', description: reason, qty: 1, unit_price: amount, sort: 0 });
-    if (lErr) { await supabase.from('credit_notes').delete().eq('id', cn.id); alert(lErr.message); return; }
+    // Credit notes are never deleted: one whose line failed to save is voided instead.
+    if (lErr) { await supabase.from('credit_notes').update({ status: 'void' }).eq('id', cn.id); alert(lErr.message); return; }
     notify(`Credit note CN-${cn.credit_number} raised`);
     qboPush('credit_note', cn.id);
     load();
