@@ -18,6 +18,7 @@ function qboPush(type, id) {
 
 export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate }) {
   const [inv, setInv] = useState(null);
+  const [marking, setMarking] = useState(false);
   const [lines, setLines] = useState([]);
   const [companies, setCompanies] = useState([]);
   const [locations, setLocations] = useState([]);
@@ -171,17 +172,22 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
   // Money received outside Stripe. What is still owed (total less credit notes less money already
   // in) is recorded as one payment, with how it came in; QuickBooks gets it as one Payment.
   const markPaid = async () => {
+    if (marking) return;
     const already = Number(inv.amount_paid || 0);
     const due = Math.max(0, Math.round((total - credited - already) * 100) / 100);
     const how = prompt(`Mark INV-${inv.invoice_number} paid outside Stripe.\n\nAmount received: ${money(due)}${credited ? ` (after ${money(credited)} of credit notes)` : ''}.\n\nHow was it paid? For example: check 1234, bank transfer, financing.`, '');
     if (how == null) return;
-    if (due > 0) {
-      const { error } = await supabase.from('invoice_payments').insert({ invoice_id: invoiceId, amount: due, method: 'other', note: how.trim() || null, created_by: profile.id });
-      // Before SQL 094 the table is not there: the invoice is still marked paid, as before.
-      if (error && error.code !== '42P01' && error.code !== 'PGRST205') { alert(error.message); return; }
+    setMarking(true);
+    try {
+      // One server step: records the payment and marks the invoice paid, or refuses if it already is.
+      const { error } = await supabase.rpc('invoice_mark_paid', { p_invoice: invoiceId, p_note: how.trim() || null });
+      if (error) { alert(error.message); return; }
+      await load();
+      qboPush('invoice', invoiceId);
+      notify('Marked paid');
+    } finally {
+      setMarking(false);
     }
-    if (await save({ status: 'paid', paid_at: new Date().toISOString(), amount_paid: already + due })) qboPush('invoice', invoiceId);
-    notify('Marked paid');
   };
   // Charge the card captured at contract signing (off-session). The webhook
   // finalises the invoice → paid, so we only kick it off here.
@@ -275,7 +281,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
             <button onClick={downloadPdf} disabled={pdfBusy} title="Download this invoice as a PDF" className="btn-ghost px-3 py-2 rounded-xl text-sm flex items-center gap-1.5 disabled:opacity-50"><FileDown size={14} /> {pdfBusy ? 'Preparing…' : 'PDF'}</button>
             {!locked && <button onClick={sendInvoice} disabled={sending} className="btn-glass px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50"><Send size={14} /> {sending ? 'Sending…' : inv.sent_at ? 'Resend' : 'Send'}</button>}
             {!locked && <button onClick={chargeCard} disabled={charging} title={cardOnFile ? 'Charge the card captured at signing' : 'No card on file — falls back to a payment link'} className="px-3 py-2 rounded-xl text-sm font-semibold bg-blue-500/15 text-blue-700 border border-blue-500/30 flex items-center gap-1.5 disabled:opacity-50"><CreditCard size={14} /> {charging ? 'Charging…' : 'Charge card'}</button>}
-            {!locked && <button onClick={markPaid} className="px-3 py-2 rounded-xl text-sm font-semibold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30 flex items-center gap-1.5"><Check size={14} /> Mark paid</button>}
+            {!locked && <button onClick={markPaid} disabled={marking} className="disabled:opacity-50 px-3 py-2 rounded-xl text-sm font-semibold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30 flex items-center gap-1.5"><Check size={14} /> Mark paid</button>}
             {inv.status !== 'draft' && inv.status !== 'void' && <button onClick={addCredit} title="Raise a credit note against this invoice" className="btn-ghost px-3 py-2 rounded-xl text-sm flex items-center gap-1.5"><Undo2 size={14} /> Credit note</button>}
             {!locked && <button onClick={voidInvoice} title="Void" className="btn-ghost px-3 py-2 rounded-xl text-sm flex items-center gap-1.5 text-muted"><Ban size={14} /></button>}
             {profile.role === 'owner' && <button onClick={del} title="Delete" className="px-3 py-2 text-red-600 border border-red-200 rounded-xl hover:bg-red-50"><Trash2 size={14} /></button>}

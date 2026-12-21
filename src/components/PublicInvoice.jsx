@@ -45,6 +45,11 @@ export default function PublicInvoice({ token }) {
   const { invoice: inv, seller, company, contact, location, items } = data;
   const accent = seller.accent || '#15C26A';
   const isPaid = inv.status === 'paid' || justPaid;
+  // What is left to pay: the total less credit notes less money already received.
+  const credits = inv.credits || [];
+  const paidSoFar = Number(inv.paid || 0);
+  const balance = inv.balance != null ? Number(inv.balance) : Number(inv.total || 0);
+  const showBalance = credits.length > 0 || paidSoFar > 0;
 
   return (
     <Page>
@@ -117,14 +122,19 @@ export default function PublicInvoice({ token }) {
             <div className="w-60 space-y-1.5 text-sm">
               <div className="flex justify-between text-slate-500"><span>Subtotal</span><span className="tabular-nums">{money(inv.subtotal)}</span></div>
               <div className="flex justify-between text-slate-500"><span>Sales Tax</span><span className="tabular-nums">{money(inv.tax_amount)}</span></div>
-              <div className="flex justify-between text-base font-bold text-slate-900 pt-1.5 border-t border-slate-200"><span>Total due</span><span className="tabular-nums">{money(inv.total)}</span></div>
+              <div className={`flex justify-between pt-1.5 border-t border-slate-200 ${showBalance ? 'text-slate-700 font-semibold' : 'text-base font-bold text-slate-900'}`}><span>{showBalance ? 'Total' : 'Total due'}</span><span className="tabular-nums">{money(inv.total)}</span></div>
+              {credits.map(c => (
+                <div key={c.number} className="flex justify-between text-slate-500"><span>Credit note CN-{c.number}</span><span className="tabular-nums">-{money(c.total)}</span></div>
+              ))}
+              {paidSoFar > 0 && <div className="flex justify-between text-slate-500"><span>Paid</span><span className="tabular-nums">-{money(paidSoFar)}</span></div>}
+              {showBalance && <div className="flex justify-between text-base font-bold text-slate-900 pt-1.5 border-t border-slate-200"><span>Balance due</span><span className="tabular-nums">{money(balance)}</span></div>}
             </div>
           </div>
         </div>
 
         {/* Pay */}
         <div className="px-8 pb-6">
-          {isPaid ? (
+          {isPaid || balance <= 0 ? (
             <div className="rounded-xl p-4 text-center font-semibold" style={{ background: '#ecfdf5', color: '#065f46' }}>
               ✓ Paid{inv.paid_at ? ` on ${fmtDate(inv.paid_at.slice(0, 10))}` : ''} — thank you!
             </div>
@@ -133,7 +143,7 @@ export default function PublicInvoice({ token }) {
               <button onClick={pay} disabled={paying}
                 className="w-full py-3.5 rounded-xl text-white font-bold text-base transition hover:opacity-90 disabled:opacity-50"
                 style={{ background: accent }}>
-                {paying ? 'Redirecting…' : `Pay ${money(inv.total)} by card`}
+                {paying ? 'Redirecting…' : `Pay ${money(balance)} by card`}
               </button>
               {error && <div className="text-sm text-red-600 text-center mt-2">{error}</div>}
               <div className="text-[11px] text-slate-400 text-center mt-2">Secure card payment powered by Stripe</div>

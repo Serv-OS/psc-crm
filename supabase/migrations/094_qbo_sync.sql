@@ -59,6 +59,9 @@ create table if not exists public.qbo_settings (
   -- DIFFERENT company is refused while records are linked to this one.
   last_realm_id           text,
   last_environment        text,
+  -- Goes up by one each time test records are deleted, so Intuit never answers a real send
+  -- with the deleted test record it replaced (it is part of every create's request id).
+  cleanup_gen             int not null default 0,
   updated_at              timestamptz not null default now()
 );
 insert into public.qbo_settings (id) values (1) on conflict (id) do nothing;
@@ -184,9 +187,42 @@ create index if not exists invoice_payments_invoice_idx on public.invoice_paymen
 alter table public.invoice_payments enable row level security;
 drop policy if exists invoice_payments_read on public.invoice_payments;
 create policy invoice_payments_read on public.invoice_payments for select to authenticated using (true);
+-- No login writes rows directly: the Stripe webhook (server) and invoice_mark_paid below do.
 drop policy if exists invoice_payments_insert on public.invoice_payments;
-create policy invoice_payments_insert on public.invoice_payments for insert to authenticated
-  with check (public.current_user_role() = any (array['editor', 'owner']) and method = 'other');
+
+-- Mark paid (money received outside Stripe), in one step: what is still owed (total less live
+-- credit notes less money already in) becomes one payment row, and the invoice is marked paid.
+-- Refused if the invoice is already paid, void or draft. Owners and editors only.
+create or replace function public.invoice_mark_paid(p_invoice uuid, p_note text default null)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare
+  inv public.invoices%rowtype;
+  v_credited numeric;
+  v_due numeric;
+begin
+  if coalesce(public.current_user_role(), '') not in ('editor', 'owner') then
+    raise exception 'Only owners and editors can mark invoices paid.';
+  end if;
+  select * into inv from public.invoices where id = p_invoice for update;
+  if not found then raise exception 'Invoice not found.'; end if;
+  if inv.status = 'paid' then raise exception 'This invoice is already paid.'; end if;
+  if inv.status in ('void', 'draft') then raise exception 'Send the invoice before marking it paid.'; end if;
+  select coalesce(sum(total), 0) into v_credited from public.credit_notes where invoice_id = p_invoice and status <> 'void';
+  v_due := greatest(0, round(coalesce(inv.total, 0) - v_credited - coalesce(inv.amount_paid, 0), 2));
+  if v_due > 0 then
+    insert into public.invoice_payments (invoice_id, amount, method, note, created_by)
+    values (p_invoice, v_due, 'other', nullif(btrim(coalesce(p_note, '')), ''), auth.uid());
+  end if;
+  update public.invoices
+     set status = 'paid', paid_at = now(), amount_paid = coalesce(amount_paid, 0) + v_due
+   where id = p_invoice;
+  if inv.stage_id is not null then
+    update public.payment_stages set status = 'paid' where id = inv.stage_id;
+  end if;
+  return jsonb_build_object('ok', true, 'amount', v_due, 'credited', v_credited);
+end $$;
+revoke all on function public.invoice_mark_paid(uuid, text) from public, anon;
+grant execute on function public.invoice_mark_paid(uuid, text) to authenticated;
 grant usage on sequence public.credit_note_number_seq to authenticated;
 
 drop trigger if exists trg_credit_notes_touch on public.credit_notes;
@@ -266,5 +302,6 @@ select
 --   drop trigger trg_quote_job_number on public.quotes; drop function public.set_quote_job_number();
 --   alter table public.quotes drop column job_number;
 --   delete from public.server_settings where key = 'qbo_cron_secret';
+--   drop function public.invoice_mark_paid(uuid, text);
 --   drop table public.invoice_payments, public.credit_note_lines, public.credit_notes, public.qbo_sync_log, public.qbo_links, public.qbo_settings, public.qbo_connection;
 --   drop sequence public.credit_note_number_seq;

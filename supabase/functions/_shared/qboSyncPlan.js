@@ -54,8 +54,19 @@ export const note = (test, text) => (test ? `${TEST_MARK} · ${text}` : text).sl
 
 /** The marker that ties a QuickBooks record to its CRM record. */
 export const marker = (kind, id) => `[crm:${kind}:${id}]`;
-/** The QuickBooks row carrying this marker, if any (a lost create to adopt). */
-export const adoptByMarker = (rows, mark) => (rows || []).find((r) => String(r?.PrivateNote || '').includes(mark)) || null;
+/**
+ * The QuickBooks row carrying this marker, if any (a lost create to adopt). Never a voided row,
+ * and when sending for real never a test row (a test record left behind is not the real one).
+ */
+export function adoptByMarker(rows, mark, { test = false } = {}) {
+  return (rows || []).find((r) => {
+    const n = String(r?.PrivateNote || '');
+    if (!n.includes(mark)) return false;
+    if (/\bvoided\b/i.test(n) && !(Number(r.TotalAmt) > 0)) return false;
+    if (!test && n.startsWith(TEST_MARK)) return false;
+    return true;
+  }) || null;
+}
 
 /** A date as the calendar day in California (PSC's books), YYYY-MM-DD. */
 export function laDate(v) {
@@ -203,16 +214,24 @@ export function invoiceBody({ inv, lines, customerId, itemIdOf, test, jobNumber 
 export function paymentEvents(inv, payments) {
   if (!inv || inv.status === 'void' || inv.status === 'draft') return [];
   const rows = (payments || []).filter((p) => Number(p.amount) > 0);
-  if (rows.length) {
-    return rows.map((p) => ({
-      key: String(p.id), amount: round2(p.amount), date: laDate(p.received_at), viaStripe: p.method === 'stripe',
-      ref: p.stripe_ref || null,
-    })).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const events = rows.map((p) => ({
+    key: String(p.id), amount: round2(p.amount), date: laDate(p.received_at), viaStripe: p.method === 'stripe',
+    ref: p.stripe_ref || null,
+  }));
+  // Money on the invoice that no row explains (paid before rows were kept): one legacy event.
+  const rest = round2(round2(inv.amount_paid) - events.reduce((s, e) => s + e.amount, 0));
+  if (rest > 0.009) {
+    events.push({ key: `legacy-${inv.id}`, amount: rest, date: laDate(inv.paid_at || inv.issue_date), viaStripe: !!inv.stripe_payment_intent, ref: inv.stripe_payment_intent || null });
   }
-  const paid = round2(inv.amount_paid != null ? inv.amount_paid : 0);
-  if (!(paid > 0)) return [];
-  return [{ key: `legacy-${inv.id}`, amount: paid, date: laDate(inv.paid_at || inv.issue_date), viaStripe: !!inv.stripe_payment_intent, ref: inv.stripe_payment_intent || null }];
+  return events.sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.key.localeCompare(b.key));
 }
+
+/**
+ * What a sent Payment is pinned to: amount, date and invoice only. Once sent a Payment is fixed
+ * (it may already sit in a bank deposit), so a change of the Stripe account in Settings never
+ * rewrites it.
+ */
+export const paymentHash = (ev, invoiceQboId) => hashOf({ a: round2(ev.amount), d: ev.date, i: String(invoiceQboId) });
 
 /** What is still owed: total less live credit notes less money already received. Never below 0. */
 export function amountDue(total, credits, paid) {
@@ -278,9 +297,18 @@ function stable(v) {
   return JSON.stringify(v ?? null);
 }
 
-/** Intuit's repeat guard id for a create: from the CRM record only, so a retry after a lost
- * reply is the same request even if the record was edited in between (at most 50 characters). */
-export const requestId = (code, key) => `${code}-${key}`.slice(0, 50);
+/**
+ * Intuit's repeat guard id for a create: from the CRM record and the cleanup generation only, so
+ * a retry after a lost reply is the same request even if the record was edited in between, and
+ * after test records are deleted (generation + 1) the real send is a new request, never a replay
+ * of the deleted test one. A key too long to fit is shortened to its hash. At most 50 characters.
+ */
+export function requestId(code, key, gen = 0) {
+  const k = String(key);
+  const tail = `-g${Number(gen) || 0}`;
+  const body = `${code}-${k}`;
+  return (body.length + tail.length <= 50 ? body : `${code}-${hashOf(k)}`) + tail;
+}
 
 // ── Test records ─────────────────────────────────────────────────────────────
 const TXN_ORDER = ['credit_apply', 'payment', 'credit_note', 'invoice'];

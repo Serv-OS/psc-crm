@@ -23,7 +23,24 @@ import { ensureInvoiceForQuote, quoteContactEmail } from "../_shared/quoteInvoic
 async function markInvoicePaid(supabase: any, invoiceId: string, paidAmount: number, ref: string | null = null) {
   const { data: inv } = await supabase.from("invoices").select("*").eq("id", invoiceId).maybeSingle();
   if (!inv) return;
-  if (inv.status === "paid") return inv; // already settled — never double-count amount_paid
+  if (inv.status === "paid") {
+    // Already settled: never double-count amount_paid. But money did come in, so it is recorded
+    // (once per Stripe ref) and a person is asked to refund it or keep it as credit.
+    if (ref && paidAmount > 0) {
+      const { error: recErr } = await supabase.from("invoice_payments").insert({
+        invoice_id: invoiceId, amount: paidAmount, method: "stripe", stripe_ref: ref, received_at: new Date().toISOString(),
+        note: "Paid again after the invoice was already paid",
+      });
+      if (!recErr) {
+        const { error: logErr } = await supabase.from("qbo_sync_log").insert({
+          kind: "invoice", outcome: "attention", crm_type: "invoice", crm_key: invoiceId,
+          message: `INV-${inv.invoice_number} was paid again by Stripe (${paidAmount.toFixed(2)}, ${ref}) after it was already paid. Refund it in Stripe, or keep it as credit in QuickBooks.`,
+        });
+        if (logErr) console.error("overpaid flag failed:", logErr.message);
+      } else if (recErr.code !== "23505") console.error("invoice_payments insert failed:", recErr.message);
+    }
+    return inv;
+  }
   if (paidAmount > 0) {
     const { error: recErr } = await supabase.from("invoice_payments").insert({
       invoice_id: invoiceId, amount: paidAmount, method: "stripe", stripe_ref: ref, received_at: new Date().toISOString(),

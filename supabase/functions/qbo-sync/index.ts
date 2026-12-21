@@ -32,7 +32,7 @@ import {
   STAGE_ITEM, round2, cleanName, qboEsc, personName, jobName, customerBody, jobBody, itemBody,
   itemNameForLine, itemKey, invoiceReady, invoiceBody, paymentEvents, paymentBody, creditMemoBody,
   creditApplyBody, hashOf, requestId, cleanupPlan, testSummary, QBO_ENTITY, matchCustomer, suffixedName,
-  marker, adoptByMarker, laDate,
+  marker, adoptByMarker, laDate, paymentHash, TEST_MARK,
 } from '../_shared/qboSyncPlan.js';
 
 const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type' };
@@ -144,7 +144,8 @@ function mayTry(c: Ctx, type: string, key: string) {
 async function create(c: Ctx, entity: string, body: unknown, rid: string, adopt?: { where: string; mark: string }) {
   if (adopt) {
     try {
-      const found = adoptByMarker(await qboQueryAll(c.conn, c.token, entity, adopt.where), adopt.mark);
+      const test = String((body as any)?.PrivateNote || '').startsWith(TEST_MARK);
+      const found = adoptByMarker(await qboQueryAll(c.conn, c.token, entity, adopt.where), adopt.mark, { test });
       if (found) return found;
     } catch (e) { console.warn('[qbo-sync] adopt query', entity, (e as Error).message); }
   }
@@ -195,12 +196,12 @@ async function ensureCustomer(c: Ctx, contact: any): Promise<string> {
   let made = false;
   if (match && match.Active === false) match = await update(c, 'Customer', match.Id, { Active: true });
   if (!match) {
-    try { match = await create(c, 'Customer', customerBody(contact, c.settings.test_mode, name), requestId('cu', key)); }
+    try { match = await create(c, 'Customer', customerBody(contact, c.settings.test_mode, name), requestId('cu', key, c.settings.cleanup_gen)); }
     catch (e) {
       if (!(e instanceof QboError && e.code === '6240')) throw e;
       // The name is taken (by another customer, a vendor or an employee): use the suffixed name.
       name = suffixedName(personName(contact), contact.id);
-      match = await create(c, 'Customer', customerBody(contact, c.settings.test_mode, name), requestId('cu2', key));
+      match = await create(c, 'Customer', customerBody(contact, c.settings.test_mode, name), requestId('cu2', key, c.settings.cleanup_gen));
     }
     made = true;
   }
@@ -221,7 +222,7 @@ async function ensureJob(c: Ctx, quote: any, parentId: string, loc: any): Promis
   let found = (await qboQueryAll(c.conn, c.token, 'Customer', anyActive('DisplayName', name))).find((x: any) => x.Job && String(x.ParentRef?.value) === String(parentId));
   let made = false;
   if (found && found.Active === false) found = await update(c, 'Customer', found.Id, { Active: true });
-  if (!found) { found = await create(c, 'Customer', jobBody(parentId, jobNo, loc, c.settings.test_mode), requestId('jb', key)); made = true; }
+  if (!found) { found = await create(c, 'Customer', jobBody(parentId, jobNo, loc, c.settings.test_mode), requestId('jb', key, c.settings.cleanup_gen)); made = true; }
   await saveLink(c, 'job', key, { qbo_id: found.Id, sync_token: found.SyncToken, state: 'ok', last_error: null, tries: 0, label, test: made && !!c.settings.test_mode, last_synced_at: new Date().toISOString() });
   if (made) c.sent.push(label);
   await log(c, 'job', 'ok', `${made ? 'Made' : 'Found'} ${label} (${name})`, 'job', key, found.Id);
@@ -237,7 +238,7 @@ async function ensureItem(c: Ctx, name: string): Promise<string> {
   let found = (await qboQueryAll(c.conn, c.token, 'Item', anyActive('Name', clean)))[0];
   let made = false;
   if (found && found.Active === false) found = await update(c, 'Item', found.Id, { Active: true });
-  if (!found) { found = await create(c, 'Item', itemBody(clean, c.settings.income_account_id, c.settings.test_mode), requestId('it', hashOf(key))); made = true; }
+  if (!found) { found = await create(c, 'Item', itemBody(clean, c.settings.income_account_id, c.settings.test_mode), requestId('it', hashOf(key), c.settings.cleanup_gen)); made = true; }
   await saveLink(c, 'item', key, { qbo_id: found.Id, sync_token: found.SyncToken, state: 'ok', last_error: null, tries: 0, label: `Item ${clean}`, test: made && !!c.settings.test_mode, last_synced_at: new Date().toISOString() });
   if (made) c.sent.push(`Item ${clean}`);
   return found.Id;
@@ -296,7 +297,7 @@ async function syncInvoice(c: Ctx, w: World, inv: any) {
     let qboId = link?.qbo_id || null;
     if (!(link?.qbo_id && link.sent_hash === hash && link.state === 'ok')) {
       const saved = qboId ? await update(c, 'Invoice', qboId, body)
-        : await create(c, 'Invoice', body, requestId('in', key), { where: `DocNumber = '${qboEsc(body.DocNumber)}'`, mark: marker('inv', key) });
+        : await create(c, 'Invoice', body, requestId('in', key, c.settings.cleanup_gen), { where: `DocNumber = '${qboEsc(body.DocNumber)}'`, mark: marker('inv', key) });
       qboId = saved.Id;
       await saveLink(c, 'invoice', key, { qbo_id: saved.Id, sync_token: saved.SyncToken, sent_hash: hash, state: 'ok', last_error: null, tries: 0, label, test, last_synced_at: new Date().toISOString() });
       c.sent.push(label);
@@ -331,15 +332,20 @@ async function syncPayments(c: Ctx, w: World, inv: any, customerId: string, invo
     const label = `Payment ${ev.amount.toFixed(2)} on INV-${inv.invoice_number}`;
     if (!mayTry(c, 'payment', key)) continue;
     const link = c.links.get(lk('payment', key));
+    const hash = paymentHash(ev, invoiceQboId);
+    if (link?.qbo_id && link.state !== 'voided' && link.state !== 'test_removed') {
+      // A sent Payment is fixed: it may already be in a bank deposit. Never rewritten by the CRM.
+      if (link.sent_hash !== hash) {
+        await attention(c, 'payment', key, `${label}: the CRM now shows a different amount, date or invoice than the payment sent to QuickBooks. Check it in QuickBooks by hand.`, link.qbo_id);
+      }
+      continue;
+    }
     const body = paymentBody({ inv, ev, customerId, invoiceQboId, stripeAccountId: c.settings.stripe_account_id, test });
-    const hash = hashOf(body);
-    if (link?.qbo_id && link.sent_hash === hash && link.state === 'ok') continue;
     try {
-      const saved = link?.qbo_id ? await update(c, 'Payment', link.qbo_id, body)
-        : await create(c, 'Payment', body, requestId('pa', key), { where: `CustomerRef = '${qboEsc(customerId)}' and TxnDate = '${ev.date}'`, mark: marker('pay', key) });
+      const saved = await create(c, 'Payment', body, requestId('pa', key, c.settings.cleanup_gen), { where: `CustomerRef = '${qboEsc(customerId)}' and TxnDate = '${ev.date}'`, mark: marker('pay', key) });
       await saveLink(c, 'payment', key, { qbo_id: saved.Id, sync_token: saved.SyncToken, sent_hash: hash, state: 'ok', last_error: null, tries: 0, label, test, parent_key: invKey, last_synced_at: new Date().toISOString() });
       c.sent.push(label);
-      await log(c, 'payment', 'ok', `${link?.qbo_id ? 'Updated' : 'Sent'} ${label} (${ev.date})${ev.viaStripe ? (c.settings.stripe_account_id ? ' to Stripe clearing' : ' (Stripe, to Undeposited Funds: no Stripe account chosen)') : ' to Undeposited Funds'}`, 'payment', key, saved.Id);
+      await log(c, 'payment', 'ok', `Sent ${label} (${ev.date})${ev.viaStripe ? (c.settings.stripe_account_id ? ' to Stripe clearing' : ' (Stripe, to Undeposited Funds: no Stripe account chosen)') : ' to Undeposited Funds'}`, 'payment', key, saved.Id);
     } catch (e) {
       await failLink(c, 'payment', key, label, e, invKey);
     }
@@ -418,7 +424,7 @@ async function syncCreditNote(c: Ctx, w: World, cn: any, inv: any | null) {
     let qboId = link?.qbo_id || null;
     if (!(link?.qbo_id && link.sent_hash === hash && link.state === 'ok')) {
       const saved = qboId ? await update(c, 'CreditMemo', qboId, body)
-        : await create(c, 'CreditMemo', body, requestId('cm', key), { where: `DocNumber = '${qboEsc(body.DocNumber)}'`, mark: marker('cn', key) });
+        : await create(c, 'CreditMemo', body, requestId('cm', key, c.settings.cleanup_gen), { where: `DocNumber = '${qboEsc(body.DocNumber)}'`, mark: marker('cn', key) });
       qboId = saved.Id;
       await saveLink(c, 'credit_note', key, { qbo_id: saved.Id, sync_token: saved.SyncToken, sent_hash: hash, state: 'ok', last_error: null, tries: 0, label, test, parent_key: invKey, last_synced_at: new Date().toISOString() });
       c.sent.push(label);
@@ -432,7 +438,7 @@ async function syncCreditNote(c: Ctx, w: World, cn: any, inv: any | null) {
       if (amount > 0) {
         const date = laDate(cn.issue_date);
         const pay = await create(c, 'Payment', creditApplyBody({ customerId, invoiceQboId: invLink.qbo_id, creditQboId: qboId!, amount, date, test, label: `${label} applied to INV-${inv.invoice_number}`, key }),
-          requestId('ca', key), { where: `CustomerRef = '${qboEsc(customerId)}' and TxnDate = '${date}'`, mark: marker('ca', key) });
+          requestId('ca', key, c.settings.cleanup_gen), { where: `CustomerRef = '${qboEsc(customerId)}' and TxnDate = '${date}'`, mark: marker('ca', key) });
         await saveLink(c, 'credit_apply', key, { qbo_id: pay.Id, sync_token: pay.SyncToken, state: 'ok', label: `${label} applied`, test, parent_key: invKey, last_synced_at: new Date().toISOString() });
         await log(c, 'credit_apply', 'ok', `Applied ${label} to INV-${inv.invoice_number}: ${amount}`, 'credit_apply', key, pay.Id);
       } else {
@@ -624,6 +630,12 @@ async function deleteTestRecords(by: string | null) {
       const del = await sb.from('qbo_links').delete().eq('id', l.id);
       if (del.error) out.errors.push(`${l.label}: ${del.error.message}`);
       await log(c, 'test_cleanup', 'ok', `Deleted test ${entity} ${l.label || l.qbo_id}`, l.crm_type, l.crm_key, l.qbo_id);
+    }
+    // New generation: from now on every create is a new request to Intuit, so a real record is
+    // never answered with the deleted test record it replaced.
+    if (plan.deletes.length) {
+      const g = await sb.from('qbo_settings').update({ cleanup_gen: (Number(lock.settings.cleanup_gen) || 0) + 1 }).eq('id', 1);
+      if (g.error) out.errors.push(`Could not move to a new generation: ${g.error.message}`);
     }
     if (!out.errors.length) {
       for (const l of plan.deactivate) {

@@ -4,7 +4,7 @@ import {
   STAGE_ITEM, round2, cleanName, qboEsc, personName, jobName, customerBody, jobBody, itemBody,
   itemNameForLine, itemKey, invoiceReady, invoiceBody, paymentEvents, paymentBody, creditMemoBody,
   creditApplyBody, hashOf, requestId, cleanupPlan, testSummary, laDate, matchCustomer, suffixedName,
-  marker, adoptByMarker, amountDue, linesTotal, lineQty,
+  marker, adoptByMarker, amountDue, linesTotal, lineQty, paymentHash,
 } from '../../supabase/functions/_shared/qboSyncPlan.js';
 
 test('names QuickBooks accepts', () => {
@@ -88,8 +88,18 @@ test('one QuickBooks payment per money event, dated in California, routed by how
   // An invoice paid before the payments table: one legacy event, Stripe only if a payment intent is on it.
   const legacy = paymentEvents({ ...inv, paid_at: '2026-12-03T07:00:00Z' }, []);
   assert.deepEqual(legacy.map((e) => [e.key, e.amount, e.date, e.viaStripe]), [['legacy-i1', 3000, '2026-12-02', false]]);
+  // Rows plus one legacy event for money no row explains.
+  const mixed = paymentEvents({ ...inv, amount_paid: 3000, paid_at: '2026-12-03T07:00:00Z' }, [{ id: 'p1', amount: 1000, method: 'stripe', stripe_ref: 'pi_1', received_at: '2026-12-05T18:00:00Z' }]);
+  assert.deepEqual(mixed.map((e) => [e.key, e.amount]), [['legacy-i1', 2000], ['p1', 1000]]);
   assert.deepEqual(paymentEvents({ status: 'sent', total: 10 }, []), []);
   assert.deepEqual(paymentEvents({ status: 'void', amount_paid: 10 }, [{ id: 'x', amount: 10, method: 'other' }]), []);
+});
+
+test('a sent payment is pinned to amount, date and invoice only', () => {
+  const ev = { key: 'p1', amount: 1000, date: '2026-12-01', viaStripe: true };
+  assert.equal(paymentHash(ev, '501'), paymentHash({ ...ev, viaStripe: false, ref: 'x' }, '501'));
+  assert.notEqual(paymentHash(ev, '501'), paymentHash({ ...ev, amount: 999 }, '501'));
+  assert.notEqual(paymentHash(ev, '501'), paymentHash(ev, '502'));
 });
 
 test('paid dates are the California day', () => {
@@ -135,6 +145,10 @@ test('a lost create is found by its marker', () => {
   const m = marker('inv', 'abc');
   assert.equal(adoptByMarker([{ Id: '1', PrivateNote: 'other' }, { Id: '2', PrivateNote: `PSC CRM invoice INV-1 ${m}` }], m).Id, '2');
   assert.equal(adoptByMarker([{ Id: '1', PrivateNote: '[crm:inv:abcd]' }], m), null);
+  // A test record left behind is never adopted by a real send, nor is a voided one.
+  assert.equal(adoptByMarker([{ Id: '3', PrivateNote: `CRM TEST · PSC CRM invoice INV-1 ${m}` }], m), null);
+  assert.equal(adoptByMarker([{ Id: '3', PrivateNote: `CRM TEST · PSC CRM invoice INV-1 ${m}` }], m, { test: true }).Id, '3');
+  assert.equal(adoptByMarker([{ Id: '4', TotalAmt: 0, PrivateNote: `Voided PSC CRM invoice INV-1 ${m}` }], m), null);
 });
 
 test('credit note and applying it', () => {
@@ -153,7 +167,13 @@ test('a change is seen by its hash, key order does not matter', () => {
   assert.notEqual(hashOf({ a: 1 }), hashOf({ a: 2 }));
   assert.equal(hashOf({ a: 1 }).length, 16);
   assert.ok(requestId('in', '0b6f6d1e-1c1a-4c47-9f3f-6d3b1b2a9c10').length <= 50);
-  assert.equal(requestId('in', 'k'), 'in-k');
+  assert.equal(requestId('in', 'k'), 'in-k-g0');
+  // After a cleanup the generation moves on, so the real send is a new request.
+  assert.notEqual(requestId('in', 'k', 1), requestId('in', 'k', 0));
+  const long = requestId('pa', 'legacy-0b6f6d1e-1c1a-4c47-9f3f-6d3b1b2a9c10', 12);
+  assert.ok(long.length <= 50);
+  assert.ok(long.endsWith('-g12'));
+  assert.notEqual(long, requestId('pa', 'legacy-0b6f6d1e-1c1a-4c47-9f3f-6d3b1b2a9c10', 13));
 });
 
 test('test records: delete order and the 3 day warning', () => {
