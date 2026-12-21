@@ -224,7 +224,7 @@ function ScheduleModal({ schedule, companies, locations, contacts, products = []
     label: s.label || '', company_id: s.company_id || '', location_id: s.location_id || '', contact_id: s.contact_id || '',
     email_to: s.email_to || '', frequency: s.frequency || 'monthly', day_of_month: s.day_of_month ?? 1,
     next_run: s.next_run || new Date().toISOString().slice(0, 10), due_days: s.due_days ?? 14,
-    tax_rate: s.tax_rate ?? 20, terms: s.terms || '', notes: s.notes || '',
+    tax_rate: s.tax_rate ?? 0, terms: s.terms || '', notes: s.notes || '',
     auto_send: s.auto_send ?? true, active: s.active ?? true,
   });
   const [lines, setLines] = useState(Array.isArray(s.lines) && s.lines.length ? s.lines : [{ name: '', description: '', qty: 1, unit_price: 0 }]);
