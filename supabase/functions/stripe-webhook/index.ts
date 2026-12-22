@@ -14,15 +14,67 @@ import Stripe from "https://esm.sh/stripe@14?target=deno";
 import { invoiceEmailHtml, sendInvoiceEmail } from "../_shared/invoiceEmail.ts";
 import { ensureInvoiceForQuote, quoteContactEmail } from "../_shared/quoteInvoice.ts";
 
-// Mark a single invoice paid (in full if the running total reaches its value);
-// flip its linked payment stage to 'paid' when fully settled.
-async function markInvoicePaid(supabase: any, invoiceId: string, paidAmount: number) {
+// Mark a single invoice paid (in full if the running total, with live credit notes, reaches its
+// value); flip its linked payment stage to 'paid' when fully settled.
+// 0.10.1: each Stripe payment is also recorded in invoice_payments (method stripe, stripe_ref =
+// the payment intent, else the checkout session). That row is what QuickBooks gets as one Payment,
+// dated the day it came in. A ref already recorded means this money was already counted: stop.
+// If invoice_payments is not there yet (SQL 094 not run) the payment is still marked as before.
+// Money that arrived after the invoice was already paid: kept apart (never sent to QuickBooks as
+// a payment) and a person is asked to refund it or keep it as credit.
+async function flagOverpaid(supabase: any, inv: any, paidAmount: number, ref: string) {
+  const { error: upErr } = await supabase.from("invoice_payments").update({ overpaid: true, note: "Paid again after the invoice was already paid" }).eq("stripe_ref", ref);
+  if (upErr) console.error("overpaid mark failed:", upErr.message);
+  const { error: logErr } = await supabase.from("qbo_sync_log").insert({
+    kind: "invoice", outcome: "attention", crm_type: "invoice", crm_key: inv.id,
+    message: `INV-${inv.invoice_number} was paid again by Stripe (${paidAmount.toFixed(2)}, ${ref}) after it was already paid. Refund it in Stripe, or keep it as credit in QuickBooks.`,
+  });
+  if (logErr) console.error("overpaid flag failed:", logErr.message);
+}
+
+async function markInvoicePaid(supabase: any, invoiceId: string, paidAmount: number, ref: string | null = null) {
   const { data: inv } = await supabase.from("invoices").select("*").eq("id", invoiceId).maybeSingle();
   if (!inv) return;
-  if (inv.status === "paid") return inv; // already settled — never double-count amount_paid
+  if (inv.status === "paid") {
+    // Already settled: never double-count amount_paid. But money did come in, so it is recorded
+    // (once per Stripe ref) and a person is asked to refund it or keep it as credit.
+    if (ref && paidAmount > 0) {
+      const { error: recErr } = await supabase.from("invoice_payments").insert({
+        invoice_id: invoiceId, amount: paidAmount, method: "stripe", stripe_ref: ref, received_at: new Date().toISOString(),
+        note: "Paid again after the invoice was already paid", overpaid: true,
+      });
+      if (!recErr) await flagOverpaid(supabase, inv, paidAmount, ref);
+      else if (recErr.code !== "23505") console.error("invoice_payments insert failed:", recErr.message);
+    }
+    return inv;
+  }
+  if (paidAmount > 0) {
+    const { error: recErr } = await supabase.from("invoice_payments").insert({
+      invoice_id: invoiceId, amount: paidAmount, method: "stripe", stripe_ref: ref, received_at: new Date().toISOString(),
+    });
+    if (recErr?.code === "23505") return inv; // this Stripe payment was already recorded
+    if (recErr) console.error("invoice_payments insert failed (payment still marked):", recErr.message);
+  }
+  // 0.10.3: the add happens in one locked database step (invoice_add_payment), so two webhooks at
+  // once cannot lose a payment. Before SQL 094 the function is not there: the old update runs.
+  const { data: added, error: rpcErr } = await supabase.rpc("invoice_add_payment", { p_invoice: invoiceId, p_amount: paidAmount });
+  if (!rpcErr) {
+    if (added?.why === "already_paid") {
+      // Another payment settled it a moment ago: this one is extra.
+      if (ref && paidAmount > 0) await flagOverpaid(supabase, inv, paidAmount, ref);
+      return inv;
+    }
+    return { ...inv, amount_paid: added?.amount_paid ?? inv.amount_paid, status: added?.paid ? "paid" : inv.status };
+  }
+  if (!["PGRST202", "42883"].includes(rpcErr.code)) console.error("invoice_add_payment failed, using the old update:", rpcErr.message);
+  let credited = 0;
+  try {
+    const { data: cns, error: cnErr } = await supabase.from("credit_notes").select("total").eq("invoice_id", invoiceId).neq("status", "void");
+    if (!cnErr) credited = (cns || []).reduce((s: number, c: any) => s + Number(c.total || 0), 0);
+  } catch { /* no credit notes table yet */ }
   const now = new Date().toISOString();
   const newPaid = Number(inv.amount_paid || 0) + paidAmount;
-  const fully = newPaid >= Number(inv.total || 0) - 0.01;
+  const fully = newPaid + credited >= Number(inv.total || 0) - 0.01;
   await supabase.from("invoices").update({
     status: fully ? "paid" : inv.status, paid_at: fully ? now : inv.paid_at, amount_paid: newPaid,
   }).eq("id", invoiceId);
@@ -61,7 +113,7 @@ async function saveCardFromSession(stripe: any, supabase: any, session: any) {
 }
 
 // Legacy (non-staged) quote payment -> single receipt invoice + email.
-async function createPaidInvoiceForQuote(supabase: any, quoteId: string, paidAmount: number) {
+async function createPaidInvoiceForQuote(supabase: any, quoteId: string, paidAmount: number, ref: string | null = null) {
   const { data: q } = await supabase.from("quotes").select("*").eq("id", quoteId).maybeSingle();
   if (!q) return;
   let inv = await ensureInvoiceForQuote(supabase, q);
@@ -91,6 +143,11 @@ async function createPaidInvoiceForQuote(supabase: any, quoteId: string, paidAmo
       qty: 1, unit_price: paidAmount, tax_rate: 0, sort: 0,
     });
     inv = created;
+  }
+  // 0.10.1: the money event for QuickBooks (one Payment, dated today, to Stripe clearing).
+  if (inv?.id && paidAmount > 0) {
+    const { error: recErr } = await supabase.from("invoice_payments").insert({ invoice_id: inv.id, amount: paidAmount, method: "stripe", stripe_ref: ref, received_at: now });
+    if (recErr && recErr.code !== "23505") console.error("invoice_payments insert failed:", recErr.message);
   }
 
   const recipient = inv.email_to || await quoteContactEmail(supabase, q);
@@ -151,24 +208,24 @@ serve(async (req) => {
         await supabase.rpc("execute_quote", { p_quote_id: quoteId });
 
         if (invoiceId) {
-          await markInvoicePaid(supabase, invoiceId, paid);
+          await markInvoicePaid(supabase, invoiceId, paid, (session.payment_intent as string) || session.id);
         } else {
           await supabase.from("quotes").update({ status: "paid", paid_at: new Date().toISOString(), amount_paid: paid, stripe_payment_intent: session.payment_intent || null }).eq("id", quoteId);
-          try { await createPaidInvoiceForQuote(supabase, quoteId, paid); }
+          try { await createPaidInvoiceForQuote(supabase, quoteId, paid, (session.payment_intent as string) || session.id); }
           catch (e) { console.error("receipt invoice failed:", (e as Error).message); }
         }
       }
 
       // Standalone invoice payment (customer paid an invoice's public Checkout link).
       const invoiceId = session.metadata?.invoice_id;
-      if (invoiceId && !quoteId) await markInvoicePaid(supabase, invoiceId, paid);
+      if (invoiceId && !quoteId) await markInvoicePaid(supabase, invoiceId, paid, (session.payment_intent as string) || session.id);
     }
 
     // Staff-triggered off-session stage charge settled.
     if (event.type === "payment_intent.succeeded") {
       const pi = event.data.object as any;
       if (pi.metadata?.source === "stage_charge" && pi.metadata?.invoice_id) {
-        await markInvoicePaid(supabase, pi.metadata.invoice_id, (pi.amount_received || pi.amount || 0) / 100);
+        await markInvoicePaid(supabase, pi.metadata.invoice_id, (pi.amount_received || pi.amount || 0) / 100, pi.id);
         if (pi.metadata?.stage_id) await supabase.from("payment_stages").update({ status: "paid" }).eq("id", pi.metadata.stage_id);
         await supabase.from("stage_charge_log").update({ outcome: "succeeded" }).eq("stripe_payment_intent", pi.id);
       }

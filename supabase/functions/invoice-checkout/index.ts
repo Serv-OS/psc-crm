@@ -4,6 +4,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@14?target=denonext";
+import { invoiceBalance } from "../_shared/invoiceBalance.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -28,7 +29,8 @@ serve(async (req) => {
     if (!conn?.secret_key) return json({ error: "Payments are not configured." }, 400);
     const stripe = new Stripe(conn.secret_key, { apiVersion: "2023-10-16" });
 
-    const amount = Number(inv.total) || 0;
+    // What is still owed: the total less live credit notes less money already received.
+    const amount = (await invoiceBalance(supabase, inv)).due;
     if (amount <= 0) return json({ error: "Nothing to charge on this invoice." }, 400);
 
     const base = origin || new URL(req.url).origin;

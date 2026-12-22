@@ -1,13 +1,24 @@
 import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '../../lib/supabase';
-import { ArrowLeft, Send, Link2, Trash2, Plus, Check, Ban, Repeat, CreditCard, FileDown } from 'lucide-react';
+import { ArrowLeft, Send, Link2, Trash2, Plus, Check, Ban, Repeat, CreditCard, FileDown, Undo2 } from 'lucide-react';
 import { money, invStatus, INV_BADGE } from './InvoicesPanel.jsx';
 import { downloadInvoicePdf } from '../../lib/invoicePdf';
 
 const FN = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1`;
 
+// Tell QuickBooks about a change now rather than at the next 15 minute sync. Silent: when
+// QuickBooks is not connected, or a sync is already running, the timer picks it up.
+function qboPush(type, id) {
+  supabase.auth.getSession().then(({ data: { session } }) => fetch(`${FN}/qbo-sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token}` },
+    body: JSON.stringify({ action: 'sync_one', type, id }),
+  })).catch(() => {});
+}
+
 export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate }) {
   const [inv, setInv] = useState(null);
+  const [marking, setMarking] = useState(false);
   const [lines, setLines] = useState([]);
   const [companies, setCompanies] = useState([]);
   const [locations, setLocations] = useState([]);
@@ -23,6 +34,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
   const [seller, setSeller] = useState(null);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [flash, setFlash] = useState('');
+  const [credits, setCredits] = useState([]);
   const canWrite = profile.role === 'owner' || profile.role === 'editor';
 
   const load = useCallback(async () => {
@@ -37,6 +49,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
       supabase.from('inv_serials').select('product_id').eq('status', 'in_stock'),
     ]);
     setInv(i.data);
+    supabase.from('credit_notes').select('*').eq('invoice_id', invoiceId).order('credit_number').then(r => setCredits(r.data || []));
     setLines((li.data || []).length ? li.data : [{ _new: true, name: '', description: '', qty: 1, unit_price: 0, tax_rate: 0 }]);
     setCompanies(c.data || []); setLocations(l.data || []); setContacts(ct.data || []);
     setProducts(pr.data || []);
@@ -46,7 +59,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
     setGlobalTerms(st.data?.invoice_terms || '');
     setSeller(st.data || {});
     // Staged billing: this invoice's stage + whether a card is on file for the job
-    if (i.data?.stage_id) supabase.from('payment_stages').select('name, status, is_deposit').eq('id', i.data.stage_id).maybeSingle().then(r => setStage(r.data));
+    if (i.data?.stage_id) supabase.from('payment_stages').select('name, status, is_deposit, amount').eq('id', i.data.stage_id).maybeSingle().then(r => setStage(r.data));
     else setStage(null);
     if (i.data?.quote_id) supabase.from('quotes').select('stripe_payment_method_id').eq('id', i.data.quote_id).maybeSingle().then(r => setCardOnFile(!!r.data?.stripe_payment_method_id));
     else setCardOnFile(false);
@@ -113,6 +126,7 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
       const d = await res.json();
       if (!res.ok) throw new Error(d.error || 'Send failed');
       notify(`Sent to ${d.to}`);
+      qboPush('invoice', invoiceId);
       load();
     } catch (e) { alert('Send failed: ' + e.message); }
     setSending(false);
@@ -155,17 +169,36 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
     setPdfBusy(false);
   };
 
+  // Money received outside Stripe. What is still owed (total less credit notes less money already
+  // in) is recorded as one payment, with how it came in; QuickBooks gets it as one Payment.
   const markPaid = async () => {
-    if (!confirm('Mark this invoice as paid (received outside Stripe)?')) return;
-    await save({ status: 'paid', paid_at: new Date().toISOString(), amount_paid: total });
-    notify('Marked paid');
+    if (marking) return;
+    const already = Number(inv.amount_paid || 0);
+    const due = Math.max(0, Math.round((total - credited - already) * 100) / 100);
+    const how = prompt(`Mark INV-${inv.invoice_number} paid outside Stripe.\n\nAmount received: ${money(due)}${credited ? ` (after ${money(credited)} of credit notes)` : ''}.\n\nHow was it paid? For example: check 1234, bank transfer, financing.`, '');
+    if (how == null) return;
+    setMarking(true);
+    try {
+      // One server step: records the payment and marks the invoice paid, or refuses if it already is.
+      const { error } = await supabase.rpc('invoice_mark_paid', { p_invoice: invoiceId, p_note: how.trim() || null });
+      if (error) { alert(error.message); return; }
+      await load();
+      qboPush('invoice', invoiceId);
+      notify('Marked paid');
+    } finally {
+      setMarking(false);
+    }
   };
   // Charge the card captured at contract signing (off-session). The webhook
   // finalises the invoice → paid, so we only kick it off here.
   const chargeCard = async () => {
     // Stage invoices are charged at their FROZEN schedule amount server-side, so we
     // don't save (and can't change) their lines here. Other invoices save first.
-    const chargeAmount = stage ? Number(inv.total) : total;
+    // What charge-stage will take: the stage amount (or the total), but never more than is still
+    // owed after credit notes and money already in.
+    const base = stage ? Number(stage.amount ?? inv.total) : total;
+    const owed = Math.max(0, Math.round((total - credited - Number(inv.amount_paid || 0)) * 100) / 100);
+    const chargeAmount = Math.min(base, owed);
     if (!confirm(`Charge ${money(chargeAmount)} to the card on file for INV-${inv.invoice_number}?`)) return;
     if (!stage && !(await save())) return;
     setCharging(true);
@@ -183,14 +216,47 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
         } else alert('Charge failed: ' + (d.error || 'Unknown error'));
         setCharging(false); return;
       }
-      notify(d.status === 'succeeded' ? 'Card charged ✓' : `Charge ${d.status}…`);
+      notify(d.status === 'paid_by_credit' ? 'Paid in full by credit notes' : d.status === 'succeeded' ? 'Card charged ✓' : `Charge ${d.status}…`);
       load();
     } catch (e) { alert('Charge failed: ' + e.message); }
     setCharging(false);
   };
   const voidInvoice = async () => {
     if (!confirm('Void this invoice? The public link will stop working.')) return;
-    await save({ status: 'void' });
+    if (await save({ status: 'void' })) qboPush('invoice', invoiceId);
+  };
+
+  // Credit notes: money taken off this invoice. One line, "Credit", with the reason.
+  const liveCredits = credits.filter(c => c.status !== 'void');
+  const credited = liveCredits.reduce((s, c) => s + Number(c.total || 0), 0);
+  const addCredit = async () => {
+    const room = Math.max(0, Number(inv.total || 0) - credited);
+    const raw = prompt(`Credit note for INV-${inv.invoice_number}. Amount (up to ${money(room)}):`, '');
+    if (raw == null) return;
+    const amount = Math.round(Number(String(raw).replace(/[$,\s]/g, '')) * 100) / 100;
+    if (!(amount > 0) || amount > room + 0.005) { alert(`Enter an amount above 0 and no more than ${money(room)}.`); return; }
+    const reason = (prompt('Reason (shown on the credit note):', '') || '').trim();
+    if (!reason) { alert('A credit note needs a reason.'); return; }
+    let contactId = inv.contact_id;
+    if (!contactId && inv.quote_id) contactId = (await supabase.from('quotes').select('contact_id').eq('id', inv.quote_id).maybeSingle()).data?.contact_id || null;
+    const { data: cn, error } = await supabase.from('credit_notes').insert({
+      invoice_id: invoiceId, contact_id: contactId, quote_id: inv.quote_id || null, reason,
+      subtotal: amount, total: amount, created_by: profile.id,
+    }).select('*').single();
+    if (error) { alert(error.message); return; }
+    const { error: lErr } = await supabase.from('credit_note_lines').insert({ credit_note_id: cn.id, name: 'Credit', description: reason, qty: 1, unit_price: amount, sort: 0 });
+    // Credit notes are never deleted: one whose line failed to save is voided instead.
+    if (lErr) { await supabase.from('credit_notes').update({ status: 'void' }).eq('id', cn.id); alert(lErr.message); return; }
+    notify(`Credit note CN-${cn.credit_number} raised`);
+    qboPush('credit_note', cn.id);
+    load();
+  };
+  const voidCredit = async (cn) => {
+    if (!confirm(`Void credit note CN-${cn.credit_number} (${money(cn.total)})?`)) return;
+    const { error } = await supabase.from('credit_notes').update({ status: 'void' }).eq('id', cn.id);
+    if (error) { alert(error.message); return; }
+    qboPush('credit_note', cn.id);
+    load();
   };
   const del = async () => {
     if (!confirm(`Delete invoice INV-${inv.invoice_number}? This cannot be undone.`)) return;
@@ -219,7 +285,8 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
             <button onClick={downloadPdf} disabled={pdfBusy} title="Download this invoice as a PDF" className="btn-ghost px-3 py-2 rounded-xl text-sm flex items-center gap-1.5 disabled:opacity-50"><FileDown size={14} /> {pdfBusy ? 'Preparing…' : 'PDF'}</button>
             {!locked && <button onClick={sendInvoice} disabled={sending} className="btn-glass px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50"><Send size={14} /> {sending ? 'Sending…' : inv.sent_at ? 'Resend' : 'Send'}</button>}
             {!locked && <button onClick={chargeCard} disabled={charging} title={cardOnFile ? 'Charge the card captured at signing' : 'No card on file — falls back to a payment link'} className="px-3 py-2 rounded-xl text-sm font-semibold bg-blue-500/15 text-blue-700 border border-blue-500/30 flex items-center gap-1.5 disabled:opacity-50"><CreditCard size={14} /> {charging ? 'Charging…' : 'Charge card'}</button>}
-            {!locked && <button onClick={markPaid} className="px-3 py-2 rounded-xl text-sm font-semibold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30 flex items-center gap-1.5"><Check size={14} /> Mark paid</button>}
+            {!locked && <button onClick={markPaid} disabled={marking} className="disabled:opacity-50 px-3 py-2 rounded-xl text-sm font-semibold bg-emerald-500/15 text-emerald-700 border border-emerald-500/30 flex items-center gap-1.5"><Check size={14} /> Mark paid</button>}
+            {inv.status !== 'draft' && inv.status !== 'void' && <button onClick={addCredit} title="Raise a credit note against this invoice" className="btn-ghost px-3 py-2 rounded-xl text-sm flex items-center gap-1.5"><Undo2 size={14} /> Credit note</button>}
             {!locked && <button onClick={voidInvoice} title="Void" className="btn-ghost px-3 py-2 rounded-xl text-sm flex items-center gap-1.5 text-muted"><Ban size={14} /></button>}
             {profile.role === 'owner' && <button onClick={del} title="Delete" className="px-3 py-2 text-red-600 border border-red-200 rounded-xl hover:bg-red-50"><Trash2 size={14} /></button>}
           </div>
@@ -302,9 +369,27 @@ export default function InvoiceBuilder({ invoiceId, profile, onClose, onNavigate
                 <div className="flex justify-between text-muted"><span>Sales Tax</span><span className="tabular-nums">{money(taxAmount)}</span></div>
                 <div className="flex justify-between text-base font-bold text-paper pt-1.5 border-t border-bdr"><span>Total</span><span className="tabular-nums">{money(total)}</span></div>
                 {inv.status === 'paid' && <div className="flex justify-between text-emerald-600 font-semibold"><span>Paid</span><span className="tabular-nums">{money(inv.amount_paid ?? total)}</span></div>}
+                {credited > 0 && <div className="flex justify-between text-muted"><span>Credited</span><span className="tabular-nums">-{money(credited)}</span></div>}
               </div>
             </div>
           </div>
+
+          {/* Credit notes */}
+          {credits.length > 0 && (
+            <div className="glass-card rounded-2xl p-5 space-y-2">
+              <span className={label}>Credit notes</span>
+              {credits.map(cn => (
+                <div key={cn.id} className="flex items-center gap-3 glass-inner rounded-xl px-3 py-2 text-sm">
+                  <span className="font-semibold text-paper">CN-{cn.credit_number}</span>
+                  <span className="text-muted">{cn.issue_date}</span>
+                  <span className="flex-1 text-muted truncate">{cn.reason}</span>
+                  <span className={`tabular-nums font-mono ${cn.status === 'void' ? 'line-through text-dim' : 'text-paper'}`}>{money(cn.total)}</span>
+                  {cn.status === 'void' ? <span className="text-[10px] font-bold uppercase text-dim">void</span>
+                    : canWrite && <button onClick={() => voidCredit(cn)} className="text-xs text-muted hover:text-red-600">Void</button>}
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Notes + terms */}
           <div className="glass-card rounded-2xl p-5 space-y-3">

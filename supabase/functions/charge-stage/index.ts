@@ -10,12 +10,15 @@
 //  - A per-attempt Stripe idempotency key collapses network-level retries.
 //  - The deposit stage is owned by the signing Checkout flow and is NOT charged
 //    here. The PAID marking is left entirely to the webhook (no double count).
-// We always charge the FROZEN payment_stages.amount, never the mutable invoice
-// total, so edited line items can't change what gets charged.
+// We charge the FROZEN payment_stages.amount, never the mutable invoice total, so
+// edited line items can't change what gets charged. 0.10.2: never more than is still
+// owed (total less live credit notes less money already in); if credit notes cover
+// the rest, the invoice and stage are marked paid with no charge.
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import Stripe from "https://esm.sh/stripe@14?target=deno";
+import { invoiceBalance } from "../_shared/invoiceBalance.ts";
 
 const CURRENCY = "usd";
 const cors = {
@@ -76,6 +79,19 @@ serve(async (req) => {
       // Non-stage invoice already has a charge attempt recorded — refuse to re-charge.
       return json({ error: "A charge has already been started for this invoice.", code: "in_flight" }, 409);
     }
+    let bal;
+    try { bal = await invoiceBalance(supabase, inv); }
+    catch (e) {
+      if (stageId) await supabase.from("payment_stages").update({ status: "invoiced" }).eq("id", stageId);
+      return json({ error: (e as Error).message }, 500);
+    }
+    if (bal.due <= 0 && bal.credited > 0 && !["draft", "void"].includes(inv.status)) {
+      // Credit notes cover what is left: nothing to charge, the invoice is settled.
+      await supabase.from("invoices").update({ status: "paid", paid_at: new Date().toISOString() }).eq("id", inv.id);
+      if (stageId) await supabase.from("payment_stages").update({ status: "paid" }).eq("id", stageId);
+      return json({ status: "paid_by_credit", message: "Credit notes cover what is left on this invoice, so nothing was charged. It is now marked paid." });
+    }
+    amount = Math.min(amount, bal.due);
     if (amount <= 0) {
       if (stageId) await supabase.from("payment_stages").update({ status: "invoiced" }).eq("id", stageId);
       return json({ error: "Nothing to charge on this invoice." }, 400);

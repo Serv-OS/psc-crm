@@ -14,6 +14,11 @@ verify_jwt = false
 verify_jwt = false
 [functions.ms-oauth-callback]
 verify_jwt = false
+# QuickBooks: Intuit's redirect (GET) and the 15 minute timer call with no login; both check callers themselves.
+[functions.qbo-connect]
+verify_jwt = false
+[functions.qbo-sync]
+verify_jwt = false
 [functions.quote-checkout]
 verify_jwt = false
 [functions.quote-public]

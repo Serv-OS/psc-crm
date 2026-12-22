@@ -3,6 +3,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { invoiceBalance } from "../_shared/invoiceBalance.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -30,6 +31,12 @@ serve(async (req) => {
       supabase.from("support_settings").select("invoice_terms, business_name, business_address, business_email, business_phone, quote_accent, logo_url").eq("id", 1).maybeSingle(),
     ]);
 
+    // Credit notes and money already in, so the page shows (and charges) only the balance.
+    // If they cannot be read, balance is null and the page asks the customer to get in touch
+    // rather than offering the full total.
+    let bal: any = null;
+    try { bal = await invoiceBalance(supabase, inv); } catch (e) { console.error("balance read failed:", (e as Error).message); }
+
     if (inv.status === "sent") await supabase.from("invoices").update({ status: "viewed" }).eq("id", inv.id);
 
     const s = settings || {};
@@ -41,6 +48,8 @@ serve(async (req) => {
         tax_rate: inv.tax_rate, subtotal: inv.subtotal, tax_amount: inv.tax_amount, total: inv.total,
         terms: inv.terms || s.invoice_terms || "", notes: inv.notes || "", paid_at: inv.paid_at,
         amount_paid: inv.amount_paid, overdue,
+        credits: (bal?.credits || []).map((c: any) => ({ number: c.credit_number, issue_date: c.issue_date, reason: c.reason || "", total: c.total })),
+        credited: bal ? bal.credited : null, paid: bal ? bal.paid : Number(inv.amount_paid || 0), balance: bal ? bal.due : null,
       },
       seller: {
         name: s.business_name || "ServOS", address: s.business_address || "",

@@ -174,6 +174,7 @@ export default function Shell({ session }) {
     else if (type === 'processing') { setView('processing'); }
     else if (type === 'invoice') { setView('invoice_detail'); setDetailId(id); }
     else if (type === 'account') { setView('account'); }
+    else if (type === 'settings') { setView('settings'); }
     else if (type === 'inbox') { setView('inbox'); }
     else if (type === 'calendar') { setView('calendar'); }
     else if (type === 'chat') { setView('chat'); }

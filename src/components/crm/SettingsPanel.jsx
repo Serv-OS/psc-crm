@@ -4,6 +4,7 @@ import { TEAM_OPTIONS, TEAM_LABELS } from '../UsersPanel.jsx';
 import AiSettingsCard from './AiSettingsCard.jsx';
 import SalesChatCard from './SalesChatCard.jsx';
 import BrandingCard from './BrandingCard.jsx';
+import QuickBooksCard from './QuickBooksCard.jsx';
 import { connectMicrosoft, useMicrosoftSupportConnection, clearMicrosoftConfigCache } from '../../lib/useMicrosoft.js';
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -176,6 +177,9 @@ export default function SettingsPanel({ profile }) {
               )}
             </div>
           </div>
+
+          {/* Accounting (QuickBooks) */}
+          <QuickBooksCard profile={profile} />
 
           {/* Ticket auto-assignment */}
           {settings && (
