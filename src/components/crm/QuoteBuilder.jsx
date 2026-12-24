@@ -1,6 +1,7 @@
 import { useEffect, useState, useMemo, useRef } from 'react';
 import { supabase } from '../../lib/supabase';
 import { handleClosedWon } from '../../lib/dealHelpers';
+import JobCostsCard from './JobCostsCard';
 import { buildEngineConfig, computeQuote, buildEstimateRecord } from '../../lib/quoteEngine';
 import { DEFAULT_STAGES, defaultStages, stageAmounts, stageCents, scheduleLabel } from '../../lib/paymentStages';
 import { pickOptions, picksToQty, qtyToPicks, quickLines, isPerSqft, autoTrimLengths } from '../../lib/quickEstimate';
@@ -445,6 +446,8 @@ export default function QuoteBuilder({ quoteId, profile, onClose, onNavigate }) 
                 {stagesLocked && <div className="px-4 py-2 text-[10px] text-dim border-t border-bdr">Schedule locked — a stage has been invoiced or charged, so amounts can't change.</div>}
               </div>
             )}
+            {/* Job costs from QuickBooks and profit (signed jobs only) */}
+            <JobCostsCard quote={quote} profile={profile} />
             {/* Project details */}
             <div className="glass-card rounded-2xl p-4">
               <div className="text-sm font-bold text-paper mb-3">Project details</div>

@@ -113,7 +113,7 @@ export default function QuickBooksCard({ profile }) {
         <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-sm font-bold text-emerald-700">QB</div>
         <div className="flex-1">
           <div className="text-base font-bold text-paper">QuickBooks</div>
-          <div className="text-xs text-muted">Customers, jobs, items, invoices, payments and credit notes sent from the CRM</div>
+          <div className="text-xs text-muted">Customers, jobs, items, invoices, payments, credit notes and Stripe payouts sent from the CRM; job costs read back</div>
         </div>
         {connected && s.test_mode && <span className="px-2 py-0.5 text-[9px] font-bold uppercase rounded bg-amber-100 text-amber-700 border border-amber-200">Test mode</span>}
         {connected && conn?.connection?.environment === 'sandbox' && <span className="px-2 py-0.5 text-[9px] font-bold uppercase rounded bg-blue-100 text-blue-700 border border-blue-200">Test company</span>}
@@ -201,6 +201,33 @@ export default function QuickBooksCard({ profile }) {
                   <div className="text-[11px] text-dim mt-1">Money taken another way (check, transfer, financing) goes to Undeposited Funds.</div>
                 </div>
                 <div>
+                  <label className={label}>Stripe pays out to (bank)</label>
+                  {accounts ? (
+                    <select className={sel + ' w-full'} value={s.bank_account_id || ''} disabled={!!busy}
+                      onChange={(e) => { const a = accounts.bank.find((x) => x.id === e.target.value); saveSetting({ bank_account_id: a?.id || null, bank_account_name: a?.name || null }); }}>
+                      <option value="">Choose…</option>
+                      {accounts.bank.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                    </select>
+                  ) : (
+                    <button onClick={loadAccounts} disabled={!!busy} className={btn + ' w-full text-left'}>{s.bank_account_name || 'Choose…'}</button>
+                  )}
+                </div>
+                <div>
+                  <label className={label}>Stripe fees go to</label>
+                  {accounts ? (
+                    <div className="flex gap-2">
+                      <select className={sel + ' flex-1'} value={s.fee_account_id || ''} disabled={!!busy}
+                        onChange={(e) => { const a = accounts.expense.find((x) => x.id === e.target.value); saveSetting({ fee_account_id: a?.id || null, fee_account_name: a?.name || null }); }}>
+                        <option value="">Choose…</option>
+                        {accounts.expense.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                      </select>
+                      {!accounts.expense.some((a) => a.name === 'Stripe Fees') && <button onClick={() => run('makefee', 'qbo-sync', { action: 'make_fee_account' }, () => setAccounts(null))} disabled={!!busy} className={btn}>Make "Stripe Fees"</button>}
+                    </div>
+                  ) : (
+                    <button onClick={loadAccounts} disabled={!!busy} className={btn + ' w-full text-left'}>{s.fee_account_name || 'Choose…'}</button>
+                  )}
+                </div>
+                <div>
                   <label className={label}>Send invoices issued from</label>
                   <input type="date" className={sel + ' w-full'} value={s.start_date || ''} disabled={!!busy} onChange={(e) => e.target.value && saveSetting({ start_date: e.target.value })} />
                 </div>
@@ -218,6 +245,29 @@ export default function QuickBooksCard({ profile }) {
               </div>
               {isOwner && <button onClick={syncProducts} disabled={!!busy || !s.income_account_id} title={s.income_account_id ? '' : 'Choose the income account first'} className={btn}>{busy === 'products' ? 'Sending items…' : 'Sync products'}</button>}
               <button onClick={syncNow} disabled={!!busy} className="btn-glass px-4 py-2 rounded-xl text-sm font-semibold disabled:opacity-50">{busy === 'sync' ? 'Syncing…' : 'Sync now'}</button>
+            </div>
+
+            {/* Stripe payouts: each one a QuickBooks deposit that matches the bank feed */}
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <span className={label + ' !mb-0'}>Stripe payouts</span>
+                {sync.clearing && <span className="ml-auto text-xs text-muted">{sync.clearing.name}: <span className="font-mono text-paper">${Number(sync.clearing.balance || 0).toFixed(2)}</span> on its way to the bank</span>}
+              </div>
+              {!(s.stripe_account_id && s.bank_account_id && s.fee_account_id) ? (
+                <div className="text-sm text-dim">Choose where Stripe payments go, the bank Stripe pays out to and the fees account. Then each payout becomes one deposit in QuickBooks: the payments at full amount, less the fees, so it matches the bank feed.</div>
+              ) : !sync.payouts?.length ? (
+                <div className="text-sm text-dim">No payouts yet. Paid Stripe payouts from {s.start_date} on show here after the next sync.</div>
+              ) : sync.payouts.map((p) => (
+                <div key={p.id} className="flex items-start gap-3 p-2 glass-inner rounded-xl text-sm">
+                  <div className="w-20 shrink-0 text-muted">{p.arrival_date}</div>
+                  <div className="flex-1 min-w-0">
+                    <div className="text-paper"><span className="font-mono">${Number(p.amount).toFixed(2)}</span> to the bank <span className="text-dim">({p.payments} payment{p.payments === 1 ? '' : 's'} ${Number(p.gross).toFixed(2)}, fees ${Number(p.fees).toFixed(2)})</span></div>
+                    {p.state !== 'done' && p.state !== 'by_hand' && p.message && <div className={`text-xs ${p.state === 'attention' ? 'text-amber-700' : 'text-dim'}`}>{p.message}</div>}
+                  </div>
+                  <span className={`shrink-0 px-2 py-0.5 text-[9px] font-bold uppercase rounded border ${p.state === 'done' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : p.state === 'attention' ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-card text-dim border-bdr'}`}>{p.state === 'done' ? (p.test ? 'Test deposit' : 'In QuickBooks') : p.state === 'by_hand' ? 'Entered by hand' : p.state === 'attention' ? 'Needs a person' : 'Waiting'}</span>
+                </div>
+              ))}
+              <div className="text-[11px] text-dim">Job costs: {sync.costs?.lines || 0} bill and expense lines on CRM jobs, read {when(sync.costs?.since)}. They show on each job.</div>
             </div>
 
             {!s.auto_sync && <div className="text-sm px-3 py-2 rounded-xl bg-card border border-bdr text-muted">Automatic sync is off: nothing is sent until you press Sync now or switch on "Sync every 15 minutes".</div>}
