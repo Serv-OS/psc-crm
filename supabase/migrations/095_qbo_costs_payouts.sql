@@ -37,7 +37,8 @@ create table if not exists public.stripe_payouts (
   gross         numeric not null default 0,    -- card payments in it
   fees          numeric not null default 0,
   payments      int not null default 0,
-  state         text not null default 'waiting' check (state in ('waiting', 'attention', 'done')),
+  -- by_hand: a person recorded this payout in QuickBooks (pressed Done): the CRM never touches it again.
+  state         text not null default 'waiting' check (state in ('waiting', 'attention', 'done', 'by_hand')),
   message       text,
   qbo_id        text,                          -- the QuickBooks Deposit
   test          boolean not null default false,

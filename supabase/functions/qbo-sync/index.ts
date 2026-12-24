@@ -40,7 +40,7 @@ import {
   creditApplyBody, hashOf, requestId, cleanupPlan, testSummary, QBO_ENTITY, matchCustomer, suffixedName,
   marker, adoptByMarker, laDate, paymentHash, TEST_MARK,
 } from '../_shared/qboSyncPlan.js';
-import { COST_ENTITIES, costRows, cdcChanges, costsMode, readPayout, payoutPlan, depositBody, payoutDate } from '../_shared/qboCostsPayouts.js';
+import { COST_ENTITIES, costRows, cdcChanges, costsMode, readPayout, payoutPlan, depositBody, payoutDate, waitedTooLong, handDeposit } from '../_shared/qboCostsPayouts.js';
 
 const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type' };
 const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { ...cors, 'Content-Type': 'application/json' } });
@@ -592,7 +592,8 @@ async function runPass(by: string | null, opts: { only?: { type: string; id: str
     }
 
     // 5. Job costs back from QuickBooks. 6. Stripe payouts to QuickBooks deposits.
-    if (!opts.only && !outOfTime(c)) {
+    // A full cost reload needs about 40 seconds: left for the next pass when time is short.
+    if (!opts.only && !outOfTime(c) && (costsMode(c.settings) === 'cdc' || Date.now() - c.started < PASS_MS - 40_000)) {
       try { result.costs = await pullCosts(c); }
       catch (e) { c.errors.push(`Job costs: ${(e as Error).message}`); await log(c, 'costs', 'error', `Job costs: ${(e as Error).message}`); }
     }
@@ -649,15 +650,19 @@ async function pullCosts(c: Ctx) {
     const from = new Date(new Date(c.settings.start_date || started).getTime() - 183 * 86400000).toISOString().slice(0, 10);
     const rows: any[] = [];
     for (const entity of COST_ENTITIES) {
-      for (const txn of await qboQueryAll(c.conn, c.token, entity, `TxnDate >= '${from}'`)) rows.push(...costRows(entity, txn, jobOf));
+      const txns = await qboQueryAll(c.conn, c.token, entity, `TxnDate >= '${from}'`);
+      // qboQueryAll stops at 5,000: never treat a cut short list as the whole truth.
+      if (txns.length >= 5000) throw new Error(`QuickBooks has 5,000 or more ${entity} records since ${from}; the full cost reload stopped so no costs are lost. Tell support.`);
+      for (const txn of txns) rows.push(...costRows(entity, txn, jobOf));
     }
-    // Whole table replaced: rows for transactions gone from QuickBooks go too.
-    const del = await sb.from('qbo_job_costs').delete().neq('qbo_txn_id', '');
-    if (del.error) throw new Error(`Could not clear costs: ${del.error.message}`);
+    // Write every row stamped with this reload, then drop rows not stamped (gone from QuickBooks).
+    // A failure part way keeps the old rows: nothing is emptied first.
     for (let i = 0; i < rows.length; i += 500) {
-      const ins = await sb.from('qbo_job_costs').insert(rows.slice(i, i + 500).map((r) => ({ ...r, updated_at: started })));
-      if (ins.error) throw new Error(`Could not save costs: ${ins.error.message}`);
+      const up = await sb.from('qbo_job_costs').upsert(rows.slice(i, i + 500).map((r) => ({ ...r, updated_at: started })), { onConflict: 'qbo_type,qbo_txn_id,line_id' });
+      if (up.error) throw new Error(`Could not save costs: ${up.error.message}`);
     }
+    const del = await sb.from('qbo_job_costs').delete().lt('updated_at', started);
+    if (del.error) throw new Error(`Could not clear old costs: ${del.error.message}`);
     changed = rows.length;
     await sb.from('qbo_settings').update({ costs_since: started, costs_full_at: started }).eq('id', 1);
   } else {
@@ -728,18 +733,25 @@ async function syncPayouts(c: Ctx) {
   const sentByPi = async (pis: string[]) => {
     const map = new Map<string, any>();
     const rows = await inChunks('invoice_payments', 'id,invoice_id,amount,stripe_ref,overpaid', 'stripe_ref', pis, 'Stripe payments');
-    const legacy = await inChunks('invoices', 'id,invoice_number,stripe_payment_intent', 'stripe_payment_intent', pis, 'Stripe invoices');
+    const legacy = await inChunks('invoices', 'id,invoice_number,stripe_payment_intent,issue_date,status', 'stripe_payment_intent', pis, 'Stripe invoices');
     const invIds = [...new Set([...rows.map((r: any) => r.invoice_id), ...legacy.map((r: any) => r.id)].filter(Boolean).map(String))];
-    const invs = byId(await inChunks('invoices', 'id,invoice_number', 'id', invIds.length ? invIds : ['00000000-0000-0000-0000-000000000000'], 'invoices'));
-    for (const r of rows) {
-      const l = c.links.get(lk('payment', String(r.id)));
-      const inv = invs.get(String(r.invoice_id));
-      map.set(String(r.stripe_ref), l?.qbo_id && l.state === 'ok' ? { label: `INV-${inv?.invoice_number ?? '?'} card payment ${round2(r.amount).toFixed(2)}`, test: !!l.test } : (r.overpaid ? null : 'waiting'));
-    }
+    const invs = byId(await inChunks('invoices', 'id,invoice_number,issue_date,status', 'id', invIds.length ? invIds : ['00000000-0000-0000-0000-000000000000'], 'invoices'));
+    // What the CRM sent for this money, 'waiting' while it is still on its way to QuickBooks, or
+    // null when it never will be (invoice before the start date, void, overpaid, or stopped
+    // failing): a person records that payout.
+    const state = (inv: any, linkKey: string, amount: number | null, overpaid = false) => {
+      const l = c.links.get(lk('payment', linkKey));
+      if (l?.qbo_id && l.state === 'ok') return { label: `INV-${inv?.invoice_number ?? '?'} card payment`, test: !!l.test, ...(amount !== null ? { amount } : {}) };
+      if (overpaid || !inv || inv.status === 'void' || String(inv.issue_date || '') < String(s.start_date)) return null;
+      if (l?.state === 'error' && l.tries >= MAX_TRIES) return null;
+      return 'waiting';
+    };
+    for (const r of rows) map.set(String(r.stripe_ref), state(invs.get(String(r.invoice_id)), String(r.id), round2(r.amount), !!r.overpaid));
     for (const inv of legacy) {
       if (map.has(String(inv.stripe_payment_intent))) continue;
       const l = c.links.get(lk('payment', `legacy-${inv.id}`));
-      map.set(String(inv.stripe_payment_intent), l?.qbo_id && l.state === 'ok' ? { label: `INV-${inv.invoice_number} card payment`, test: !!l.test } : 'waiting');
+      // The legacy payment's amount is the leftover on the invoice: compare it with what was sent.
+      map.set(String(inv.stripe_payment_intent), state(inv, `legacy-${inv.id}`, l?.label ? Number(String(l.label).match(/Payment ([\d.]+)/)?.[1] ?? NaN) || null : null));
     }
     return (pi: string) => (map.has(pi) ? map.get(pi) : null);
   };
@@ -751,7 +763,7 @@ async function syncPayouts(c: Ctx) {
     const link = c.links.get(lk('deposit', id));
     if (link?.qbo_id && link.state === 'ok') continue;
     const prev = known.get(id);
-    if (prev?.state === 'done') continue;
+    if (prev?.state === 'done' || prev?.state === 'by_hand') continue;
     if (!mayTry(c, 'deposit', id)) continue;
     const label = `Stripe payout ${round2(p.amount / 100).toFixed(2)} on ${payoutDate(p)}`;
     try {
@@ -760,6 +772,16 @@ async function syncPayouts(c: Ctx) {
       const lookup = await sentByPi(read.charges.map((x) => x.pi).filter(Boolean) as string[]);
       const plan: any = payoutPlan(p, read, lookup);
       const row: any = { id, arrival_date: payoutDate(p), amount: read.net, gross: read.gross, fees: read.fees, payments: read.charges.length, updated_at: new Date().toISOString() };
+      if (plan.state === 'waiting' && waitedTooLong(prev?.created_at)) {
+        plan.state = 'attention';
+        plan.why = `has waited over 3 days: ${plan.why}. Check the payments under "Not sent", or record this payout in QuickBooks by hand.`;
+      }
+      if (plan.state === 'ready') {
+        // Someone already entered this payout's deposit in QuickBooks: never a second one.
+        const sameDay = await qboQueryAll(c.conn, c.token, 'Deposit', `TxnDate = '${payoutDate(p)}'`);
+        const hand = handDeposit(sameDay, { bankAccountId: s.bank_account_id, date: payoutDate(p), amount: read.net, mark: marker('po', id) });
+        if (hand) { plan.state = 'attention'; plan.why = `looks already entered in QuickBooks by hand (deposit ${hand.Id} for the same amount that day), so the CRM made nothing. Press Done if that is this payout.`; }
+      }
       if (plan.state !== 'ready') {
         await sb.from('stripe_payouts').upsert({ ...row, state: plan.state, message: `${label} ${plan.why}` });
         if (plan.state === 'attention') { attn++; await attention(c, 'payout', id, `${label} ${plan.why}`); } else waiting++;
@@ -899,7 +921,7 @@ Deno.serve(async (req) => {
           last_pass_at: settings.last_pass_at, last_pass_result: settings.last_pass_result,
         },
         counts: { invoices: links.filter((l) => l.crm_type === 'invoice' && l.qbo_id && l.state === 'ok').length },
-        payouts: must(await sb.from('stripe_payouts').select('id,arrival_date,amount,gross,fees,payments,state,message,test').order('arrival_date', { ascending: false }).limit(20), 'payouts') || [],
+        payouts: (await sb.from('stripe_payouts').select('id,arrival_date,amount,gross,fees,payments,state,message,test').order('arrival_date', { ascending: false }).limit(20)).data || [],
         costs: { lines: (await sb.from('qbo_job_costs').select('id', { count: 'exact', head: true })).count || 0, since: settings.costs_since },
         clearing: await clearingBalance(settings),
         errors: links.filter((l) => l.state === 'error').map((l) => ({ id: l.id, type: l.crm_type, label: l.label, error: l.last_error, tries: l.tries, at: l.updated_at, stopped: l.tries >= MAX_TRIES })),
@@ -931,8 +953,14 @@ Deno.serve(async (req) => {
     }
 
     if (action === 'resolve') {
-      const r = await sb.from('qbo_sync_log').update({ resolved_at: new Date().toISOString(), resolved_by: who.userId }).eq('id', Number(body.logId)).eq('outcome', 'attention');
+      const r = await sb.from('qbo_sync_log').update({ resolved_at: new Date().toISOString(), resolved_by: who.userId }).eq('id', Number(body.logId)).eq('outcome', 'attention').select('crm_type,crm_key');
       if (r.error) return json({ error: r.error.message }, 400);
+      // Done on a payout means a person recorded it in QuickBooks: the CRM never makes its deposit.
+      const row = (r.data as any[])?.[0];
+      if (row?.crm_type === 'payout' && row.crm_key) {
+        const u = await sb.from('stripe_payouts').update({ state: 'by_hand', updated_at: new Date().toISOString() }).eq('id', String(row.crm_key)).neq('state', 'done');
+        if (u.error) return json({ error: u.error.message }, 400);
+      }
       return json({ ok: true });
     }
 

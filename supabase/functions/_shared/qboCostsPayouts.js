@@ -15,7 +15,7 @@
 //    A payout the CRM cannot explain line by line (money that is not a CRM invoice, a refund, a
 //    dispute) is never guessed: it waits as a "needs a person" item.
 
-import { round2, note, marker, laDate, cleanName } from './qboSyncPlan.js';
+import { round2, note, marker, cleanName } from './qboSyncPlan.js';
 
 // ── Costs back ──────────────────────────────────────────────────────────────
 
@@ -96,9 +96,12 @@ export function costsMode(settings, now = Date.now()) {
 }
 
 /** A job's money: invoiced (not void), costs, profit and margin. */
-export function jobProfit(invoices, costs) {
-  const invoiced = round2((invoices || []).filter((i) => i.status !== 'void' && i.status !== 'draft').reduce((s, i) => s + (Number(i.total) || 0), 0));
-  const credited = round2((invoices || []).reduce((s, i) => s + (Number(i.credited) || 0), 0));
+export function jobProfit(invoices, costs, credits = []) {
+  const live = (invoices || []).filter((i) => i.status !== 'void' && i.status !== 'draft');
+  const liveIds = new Set(live.map((i) => String(i.id)));
+  const invoiced = round2(live.reduce((s, i) => s + (Number(i.total) || 0), 0));
+  // Credit notes count unless void or raised on a void invoice (that invoice is already out).
+  const credited = round2((credits || []).filter((n) => n.status !== 'void' && (!n.invoice_id || liveIds.has(String(n.invoice_id)))).reduce((s, n) => s + (Number(n.total) || 0), 0));
   const sales = round2(invoiced - credited);
   const cost = round2((costs || []).reduce((s, c) => s + (Number(c.amount) || 0), 0));
   const profit = round2(sales - cost);
@@ -160,6 +163,9 @@ export function payoutPlan(payout, read, sentByPi) {
     const sent = c.pi ? sentByPi(c.pi) : null;
     if (sent === 'waiting') { waiting++; continue; }
     if (!sent) { unknown.push(`${c.amount.toFixed(2)} (${c.pi || c.charge || c.txn})`); continue; }
+    if (sent.amount !== undefined && Math.abs(round2(sent.amount) - c.amount) > 0.009) {
+      return { state: 'attention', why: `has a card payment of ${c.amount.toFixed(2)} but QuickBooks has ${round2(sent.amount).toFixed(2)} for it (${sent.label}). Record this payout's deposit in QuickBooks by hand.` };
+    }
     if (test === null) test = !!sent.test;
     else if (test !== !!sent.test) return { state: 'attention', why: 'mixes test and real payments. Record it in QuickBooks by hand.' };
     lines.push({ amount: c.amount, label: sent.label });
@@ -179,7 +185,7 @@ export function payoutPlan(payout, read, sentByPi) {
  * full amount, the fees as cash back to the fees account. Its total is the money paid out.
  */
 export function depositBody({ payout, plan, read, bankAccountId, clearingAccountId, feeAccountId }) {
-  const date = laDate(new Date((Number(payout.arrival_date) || 0) * 1000).toISOString());
+  const date = payoutDate(payout);
   const b = {
     DepositToAccountRef: { value: String(bankAccountId) },
     TxnDate: date,
@@ -195,5 +201,19 @@ export function depositBody({ payout, plan, read, bankAccountId, clearingAccount
   return b;
 }
 
-/** Stripe's arrival date as the CRM's day. */
-export const payoutDate = (payout) => laDate(new Date((Number(payout?.arrival_date) || 0) * 1000).toISOString());
+/** Stripe's arrival date is midnight UTC of the bank day: that day, not the California day before. */
+export function payoutDate(payout) {
+  return new Date((Number(payout?.arrival_date) || 0) * 1000).toISOString().slice(0, 10);
+}
+
+/** A payout waiting this long for its payments to reach QuickBooks goes to a person. */
+export const PAYOUT_WAIT_DAYS = 3;
+export function waitedTooLong(firstSeen, now = Date.now()) {
+  return !!firstSeen && now - new Date(firstSeen).getTime() > PAYOUT_WAIT_DAYS * 86400000;
+}
+
+/** A deposit already in QuickBooks for this payout that the CRM did not make (entered by hand). */
+export function handDeposit(rows, { bankAccountId, date, amount, mark }) {
+  return (rows || []).find((d) => String(d?.DepositToAccountRef?.value) === String(bankAccountId) && d.TxnDate === date
+    && Math.abs(round2(d.TotalAmt) - round2(amount)) < 0.01 && !String(d.PrivateNote || '').includes(mark)) || null;
+}

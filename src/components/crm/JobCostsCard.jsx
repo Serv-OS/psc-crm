@@ -10,6 +10,7 @@ const money = (v) => `${Number(v) < 0 ? '-' : ''}$${Math.abs(Number(v || 0)).toL
 export default function JobCostsCard({ quote, profile }) {
   const [costs, setCosts] = useState(null);
   const [invoices, setInvoices] = useState([]);
+  const [credits, setCredits] = useState([]);
   const [open, setOpen] = useState(false);
   const canSee = profile?.role === 'owner' || profile?.role === 'editor';
 
@@ -21,15 +22,14 @@ export default function JobCostsCard({ quote, profile }) {
         supabase.from('invoices').select('id,total,status').eq('quote_id', quote.id),
         supabase.from('credit_notes').select('invoice_id,total,status').eq('quote_id', quote.id).neq('status', 'void'),
       ]);
-      const credited = new Map();
-      for (const n of cn.data || []) credited.set(n.invoice_id, (credited.get(n.invoice_id) || 0) + Number(n.total || 0));
-      setInvoices((inv.data || []).map((i) => ({ ...i, credited: credited.get(i.id) || 0 })));
+      setInvoices(inv.data || []);
+      setCredits(cn.data || []);
       setCosts(c.error ? [] : c.data || []);
     })();
   }, [quote?.id, quote?.job_number, canSee]);
 
   if (!canSee || !quote?.job_number || costs === null) return null;
-  const p = jobProfit(invoices, costs);
+  const p = jobProfit(invoices, costs, credits);
 
   return (
     <div className="glass-card rounded-2xl overflow-hidden">

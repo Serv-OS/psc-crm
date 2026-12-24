@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costRows, cdcChanges, costsMode, jobProfit, readPayout, payoutPlan, depositBody } from '../../supabase/functions/_shared/qboCostsPayouts.js';
+import { costRows, cdcChanges, costsMode, jobProfit, readPayout, payoutPlan, depositBody, payoutDate, waitedTooLong, handDeposit } from '../../supabase/functions/_shared/qboCostsPayouts.js';
 import { cleanupPlan, QBO_ENTITY } from '../../supabase/functions/_shared/qboSyncPlan.js';
 
 const jobOf = (id) => ({ 77: 'quote-a', 88: 'quote-b' }[id] || null);
@@ -47,7 +47,10 @@ test('costs: full reload daily, change feed between', () => {
 });
 
 test('job profit', () => {
-  const p = jobProfit([{ total: 10000, status: 'paid' }, { total: 5000, status: 'void' }, { total: 2000, status: 'sent', credited: 500 }], [{ amount: 6000 }, { amount: -200 }]);
+  const invs = [{ id: 'a', total: 10000, status: 'paid' }, { id: 'v', total: 5000, status: 'void' }, { id: 'b', total: 2000, status: 'sent' }];
+  // Credit on a live invoice and one with no invoice count; one on the void invoice and a void one do not.
+  const credits = [{ invoice_id: 'b', total: 300, status: 'issued' }, { invoice_id: null, total: 200, status: 'issued' }, { invoice_id: 'v', total: 900, status: 'issued' }, { invoice_id: 'a', total: 50, status: 'void' }];
+  const p = jobProfit(invs, [{ amount: 6000 }, { amount: -200 }], credits);
   assert.deepEqual(p, { sales: 11500, cost: 5800, profit: 5700, margin: 49.6 });
   assert.equal(jobProfit([], []).margin, null);
 });
@@ -114,4 +117,30 @@ test('test payouts are marked and deleted first in cleanup', () => {
     { crm_type: 'invoice', crm_key: 'i1', qbo_id: '1', test: true, state: 'ok' },
   ];
   assert.deepEqual(cleanupPlan(links).deletes.map((l) => l.crm_type), ['deposit', 'payment', 'invoice']);
+});
+
+test('payout date is the bank day (UTC), not the California day before', () => {
+  assert.equal(payoutDate({ arrival_date: Date.parse('2027-01-08T00:00:00Z') / 1000 }), '2027-01-08');
+});
+
+test('a payment amount that differs from what QuickBooks has goes to a person', () => {
+  const r = readPayout(payout, txns);
+  const plan = payoutPlan(payout, r, (pi) => ({ ...sent[pi], amount: pi === 'pi_a' ? 990 : 1000 }));
+  assert.equal(plan.state, 'attention');
+  assert.match(plan.why, /990\.00/);
+  assert.equal(payoutPlan(payout, r, (pi) => ({ ...sent[pi], amount: 1000 })).state, 'ready');
+});
+
+test('waiting too long, and a deposit already entered by hand', () => {
+  const now = Date.parse('2027-01-10T00:00:00Z');
+  assert.equal(waitedTooLong('2027-01-08T00:00:00Z', now), false);
+  assert.equal(waitedTooLong('2027-01-06T00:00:00Z', now), true);
+  assert.equal(waitedTooLong(null, now), false);
+  const rows = [
+    { Id: '1', DepositToAccountRef: { value: 'B' }, TxnDate: '2027-01-08', TotalAmt: 1941.5, PrivateNote: 'Stripe' },
+    { Id: '2', DepositToAccountRef: { value: 'B' }, TxnDate: '2027-01-08', TotalAmt: 1941.5, PrivateNote: 'x [crm:po:po_1]' },
+  ];
+  assert.equal(handDeposit(rows, { bankAccountId: 'B', date: '2027-01-08', amount: 1941.5, mark: '[crm:po:po_1]' }).Id, '1');
+  assert.equal(handDeposit(rows.slice(1), { bankAccountId: 'B', date: '2027-01-08', amount: 1941.5, mark: '[crm:po:po_1]' }), null);
+  assert.equal(handDeposit(rows, { bankAccountId: 'B', date: '2027-01-08', amount: 100, mark: '[crm:po:po_1]' }), null);
 });

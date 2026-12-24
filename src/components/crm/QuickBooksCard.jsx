@@ -262,9 +262,9 @@ export default function QuickBooksCard({ profile }) {
                   <div className="w-20 shrink-0 text-muted">{p.arrival_date}</div>
                   <div className="flex-1 min-w-0">
                     <div className="text-paper"><span className="font-mono">${Number(p.amount).toFixed(2)}</span> to the bank <span className="text-dim">({p.payments} payment{p.payments === 1 ? '' : 's'} ${Number(p.gross).toFixed(2)}, fees ${Number(p.fees).toFixed(2)})</span></div>
-                    {p.state !== 'done' && p.message && <div className={`text-xs ${p.state === 'attention' ? 'text-amber-700' : 'text-dim'}`}>{p.message}</div>}
+                    {p.state !== 'done' && p.state !== 'by_hand' && p.message && <div className={`text-xs ${p.state === 'attention' ? 'text-amber-700' : 'text-dim'}`}>{p.message}</div>}
                   </div>
-                  <span className={`shrink-0 px-2 py-0.5 text-[9px] font-bold uppercase rounded border ${p.state === 'done' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : p.state === 'attention' ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-card text-dim border-bdr'}`}>{p.state === 'done' ? (p.test ? 'Test deposit' : 'In QuickBooks') : p.state === 'attention' ? 'Needs a person' : 'Waiting'}</span>
+                  <span className={`shrink-0 px-2 py-0.5 text-[9px] font-bold uppercase rounded border ${p.state === 'done' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : p.state === 'attention' ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-card text-dim border-bdr'}`}>{p.state === 'done' ? (p.test ? 'Test deposit' : 'In QuickBooks') : p.state === 'by_hand' ? 'Entered by hand' : p.state === 'attention' ? 'Needs a person' : 'Waiting'}</span>
                 </div>
               ))}
               <div className="text-[11px] text-dim">Job costs: {sync.costs?.lines || 0} bill and expense lines on CRM jobs, read {when(sync.costs?.since)}. They show on each job.</div>
