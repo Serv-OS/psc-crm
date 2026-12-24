@@ -312,7 +312,7 @@ export function requestId(code, key, gen = 0) {
 }
 
 // ── Test records ─────────────────────────────────────────────────────────────
-const TXN_ORDER = ['credit_apply', 'payment', 'credit_note', 'invoice'];
+const TXN_ORDER = ['deposit', 'credit_apply', 'payment', 'credit_note', 'invoice'];
 const MASTER_ORDER = ['job', 'customer', 'item'];
 
 /**
@@ -345,4 +345,4 @@ export function testSummary(links, now = Date.now()) {
 }
 
 /** QuickBooks' word for each link type, used for read, delete and void calls. */
-export const QBO_ENTITY = { customer: 'Customer', job: 'Customer', item: 'Item', invoice: 'Invoice', payment: 'Payment', credit_apply: 'Payment', credit_note: 'CreditMemo' };
+export const QBO_ENTITY = { customer: 'Customer', job: 'Customer', item: 'Item', invoice: 'Invoice', payment: 'Payment', credit_apply: 'Payment', credit_note: 'CreditMemo', deposit: 'Deposit' };
